@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Local AMR-WB negotiation/decoder test against a running Asterisk, as a PJSIP endpoint.
+"""AMR/AMR-WB/EVS negotiation and media test against a running Asterisk, as a PJSIP endpoint.
 Environment: AMR_TEST_HOST (Asterisk IP, also the local bind address), AMR_TEST_USER (endpoint/auth user),
-AMR_TEST_PASSWORD (or AMR_TEST_AUTH_SECTION, read from /etc/asterisk/pjsip.conf), AMR_TEST_PORT (5060).
+AMR_TEST_PASSWORD (or AMR_TEST_AUTH_SECTION, read from /etc/asterisk/pjsip.conf), AMR_TEST_PORT (5060),
+AMR_TEST_RING (seconds to wait while ringing, 5), AMR_TEST_RX (file: record received RTP while sending).
+In-dialog re-INVITEs are answered with one of the offered codecs (488 if none is ours).
 usage: sip_amr_test.py <exten> <variant: be|oa|crc|robust|il|all|both> [<pktfile|recv:FILE> <ptime ms> <drop every n-th packet (0=none)>]
 The password is never printed."""
 import hashlib, os, random, re, socket, struct, sys, time
@@ -20,7 +22,7 @@ if not PASSWORD:
     PASSWORD = re.search(r"^\s*password\s*=\s*(\S+)", sec, re.M).group(1)
 md5 = lambda x: hashlib.md5(x.encode()).hexdigest()
 
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((HOST, 0)); LPORT = s.getsockname()[1]; s.settimeout(1)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((HOST, 0)); LPORT = s.getsockname()[1]; s.settimeout(0.05)
 r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); r.bind((HOST, 0)); RTP = r.getsockname()[1]
 tag = "%08x" % random.getrandbits(32); cid = "%08x@amrtest" % random.getrandbits(32)
 uri = "sip:%s@%s" % (EXT, HOST)
@@ -31,6 +33,14 @@ M = {"be": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\n"),
      "robust": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1;robust-sorting=1\r\n"),
      "il": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1;interleaving=12\r\n"),
      "all": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1;crc=1;robust-sorting=1;interleaving=12\r\n"),
+     "evs": ("97 9", "a=rtpmap:97 EVS/16000\r\n"),
+     "evshf": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 hf-only=1\r\n"),
+     "evsio": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 evs-mode-switch=1\r\n"),
+     "phone": ("97 96 9 8 0", "a=rtpmap:97 EVS/16000\r\na=rtpmap:96 AMR-WB/16000\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:0 PCMU/8000\r\n"),
+     "evsrf": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 br=13.2;bw=wb;ch-aw-recv=3\r\n"),
+     "evsst": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 ch-send=2\r\n"),
+     "evswb13": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 br=13.2;bw=wb\r\n"),
+     "evsswb": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 br=5.9-24.4;bw=nb-swb;max-red=0\r\n"),
      "both": ("96 97 9", "a=rtpmap:96 AMR-WB/16000\r\na=rtpmap:97 AMR-WB/16000\r\na=fmtp:97 octet-align=1\r\n")}[VAR]
 SDP = ("v=0\r\no=- 1 1 IN IP4 {h}\r\ns=-\r\nc=IN IP4 {h}\r\nt=0 0\r\nm=audio {p} RTP/AVP {pts} 101\r\n{a}"
        "a=rtpmap:9 G722/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:{pt}\r\na=sendrecv\r\n").format(
@@ -45,6 +55,18 @@ def recv(t=5):
         except socket.timeout: continue
         if d.startswith("SIP/2.0"): return d
         hdr = "\r\n".join(l for l in d.split("\r\n") if re.match(r"(Via|From|To|Call-ID|CSeq):", l, re.I))
+        if d.startswith("INVITE "):
+            body = d.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in d else ""
+            ours = re.findall(r"a=rtpmap:\d+ ([^/\r]+)", SDP)
+            pick = next(((pt, c) for pt, c in re.findall(r"a=rtpmap:(\d+) ([^/\r]+)", body) if c in ours and c != "telephone-event"), None)
+            if not pick:
+                send("SIP/2.0 488 Not Acceptable Here\r\n%s\r\nContent-Length: 0\r\n\r\n" % hdr); continue
+            rate = re.search(r"a=rtpmap:%s [^/]+/(\d+)" % pick[0], body).group(1)
+            sdp = ("v=0\r\no=- 1 2 IN IP4 %s\r\ns=-\r\nc=IN IP4 %s\r\nt=0 0\r\nm=audio %d RTP/AVP %s\r\na=rtpmap:%s %s/%s\r\na=sendrecv\r\n"
+                   % (HOST, HOST, RTP, pick[0], pick[0], pick[1], rate))
+            print("re-INVITE -> %s" % pick[1])
+            send("SIP/2.0 200 OK\r\n%s\r\nContact: <sip:%s@%s:%d>\r\nContent-Type: application/sdp\r\nContent-Length: %d\r\n\r\n%s"
+                 % (hdr, USER, HOST, LPORT, len(sdp), sdp)); continue
         send("SIP/2.0 200 OK\r\n%s\r\nContent-Length: 0\r\n\r\n" % hdr)
     return None
 
@@ -84,7 +106,7 @@ if a and a.split()[1] in ("401", "407"):
     auth = '%s: Digest username="%s", realm="%s", nonce="%s", uri="%s", response="%s", algorithm=MD5%s\r\n' % (
         "Authorization" if h.group(1).lower() == "www" else "Proxy-Authorization", USER, p["realm"], p["nonce"], uri, resp, q)
     cseq = 2; br = invite(2, auth); a = recv()
-while a and a.split()[1].startswith("1"): a = recv()
+while a and a.split()[1].startswith("1"): a = recv(float(os.environ.get("AMR_TEST_RING", "5")))
 if not a or a.split()[1] != "200":
     print("call result:", a.split("\r\n")[0] if a else "timeout")
     if a: ack_err(a, cseq, br)
@@ -95,26 +117,35 @@ dialog("ACK", a, cseq)
 if PKT and PKT.startswith("recv:"):
     out = open(PKT[5:], "wb"); r.settimeout(0.2); end = time.time() + 4; cnt = 0
     while time.time() < end:
+        recv(0.01)  # answer in-dialog requests (re-INVITE) while recording
         try: d = r.recv(2048)
         except socket.timeout: continue
-        if len(d) > 12 and (d[1] & 0x7f) < 100:
+        if len(d) > 12 and 96 <= (d[1] & 0x7f) < 100:
             pl = d[12 + 4 * (d[0] & 0x0f):]; out.write(struct.pack(">HI", len(pl), cnt)); out.write(pl); cnt += 1
     out.close(); print("RTP received: %d packets" % cnt)
 elif PKT:
     rport = int(re.search(r"^m=audio (\d+)", body, re.M).group(1))
     rhost = re.search(r"^c=IN IP4 (\S+)", body, re.M).group(1)
     pts = re.search(r"^m=audio \d+ RTP/AVP ([\d ]+)", body, re.M).group(1).split()
-    pt = int(next(x for x in pts if re.search(r"a=rtpmap:%s AMR-WB" % x, body)))
+    pt = int(next(x for x in pts if re.search(r"a=rtpmap:%s (AMR-WB|EVS)/" % x, body)))
     data = open(PKT, "rb").read(); off = 0; seq = random.randint(0, 60000); ts = random.randint(0, 1 << 30)
     ssrc = random.getrandbits(32); idx = sent = 0; t0 = time.time()
+    rxf = open(os.environ["AMR_TEST_RX"], "wb") if os.environ.get("AMR_TEST_RX") else None; rxn = 0; r.setblocking(False)
     while off < len(data):
         n, fidx = struct.unpack(">HI", data[off:off + 6]); pl = data[off + 6:off + 6 + n]; off += 6 + n
         if not (DROP and idx % DROP == 3):
             r.sendto(struct.pack(">BBHII", 0x80, pt | (0x80 if idx == 0 else 0), seq & 0xffff, (ts + 320 * fidx) & 0xffffffff, ssrc) + pl, (rhost, rport))
             sent += 1
         seq += 1; idx += 1
+        recv(0.001)  # answer in-dialog requests (re-INVITE) while sending
+        while rxf:
+            try: d = r.recv(2048)
+            except (BlockingIOError, socket.timeout): break
+            if len(d) > 12 and 96 <= (d[1] & 0x7f) < 128:
+                rxf.write(struct.pack(">HI", len(d) - 12 - 4 * (d[0] & 0x0f), rxn)); rxf.write(d[12 + 4 * (d[0] & 0x0f):]); rxn += 1
         time.sleep(max(0, t0 + idx * PTIME / 1000 - time.time()))
     print("RTP: %d packets, %d sent, %d dropped, pt %d" % (idx, sent, idx - sent, pt))
+    if rxf: rxf.close(); print("RTP received: %d packets" % rxn)
     time.sleep(0.5)
 else:
     time.sleep(1)

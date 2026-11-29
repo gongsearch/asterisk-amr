@@ -7,7 +7,9 @@ import os, re, socket, struct, sys, time
 PORT, VAR, OUT, SECS = int(sys.argv[1]), sys.argv[2], sys.argv[3], float(sys.argv[4])
 HOST = os.environ.get("AMR_TEST_HOST", "127.0.0.1")
 FMTP = {"be": "", "oa": "octet-align=1", "crc": "octet-align=1;crc=1", "robust": "octet-align=1;robust-sorting=1",
-        "il": "octet-align=1;interleaving=12", "all": "octet-align=1;crc=1;robust-sorting=1;interleaving=12"}[VAR]
+        "il": "octet-align=1;interleaving=12", "all": "octet-align=1;crc=1;robust-sorting=1;interleaving=12",
+        "evs": "", "evshf": "hf-only=1", "g722": "", "evs2": "ch-recv=2"}[VAR]
+CODEC = "EVS/16000" if VAR.startswith("evs") else "G722/8000" if VAR == "g722" else "AMR-WB/16000"
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((HOST, PORT)); s.settimeout(0.2)
 r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); r.bind((HOST, 0)); r.settimeout(0.05); RTP = r.getsockname()[1]
 out = open(OUT, "wb"); cnt = 0; end = time.time() + 30; answered = None; pt = None; callid = None; recording = True
@@ -28,15 +30,25 @@ while time.time() < end:
                 s.sendto(("SIP/2.0 200 OK\r\n%s\r\nTo: %s\r\nContent-Length: 0\r\n\r\n" % (hdrs(m), to0)).encode(), addr)
             continue
         to = re.search(r"^(?:To|t):\s*(.*)$", m, re.M | re.I).group(1).strip()
+        if meth == "INVITE" and answered and ";tag=uas1" in to:
+            body = m.split("\r\n\r\n", 1)[1]
+            mm = re.search(r"a=rtpmap:(\d+) " + CODEC, body)
+            if not mm:
+                s.sendto(("SIP/2.0 488 Not Acceptable Here\r\n%s\r\nTo: %s\r\nContent-Length: 0\r\n\r\n" % (hdrs(m), to)).encode(), addr)
+                print("re-INVITE without %s -> 488" % CODEC)
+                continue
+            print("re-INVITE with %s -> 200" % CODEC)
         if meth == "INVITE":
             body = m.split("\r\n\r\n", 1)[1]
-            pt = int(re.search(r"a=rtpmap:(\d+) AMR-WB/16000", body).group(1))
+            mm = re.search(r"a=rtpmap:(\d+) " + CODEC, body)
+            pt = int(mm.group(1)) if mm else 9
             sdp = ("v=0\r\no=- 2 2 IN IP4 {h}\r\ns=-\r\nc=IN IP4 {h}\r\nt=0 0\r\nm=audio {p} RTP/AVP {pt}\r\n"
-                   "a=rtpmap:{pt} AMR-WB/16000\r\n{f}a=ptime:20\r\na=sendrecv\r\n").format(
+                   "a=rtpmap:{pt} {c}\r\n{f}a=ptime:20\r\na=sendrecv\r\n").format(c=CODEC, 
                 h=HOST, p=RTP, pt=pt, f=("a=fmtp:%d %s\r\n" % (pt, FMTP)) if FMTP else "")
-            resp = ("SIP/2.0 200 OK\r\n%s\r\nTo: %s;tag=uas1\r\nContact: <sip:uas@%s:%d>\r\nContent-Type: application/sdp\r\n"
+            resp = ("SIP/2.0 200 OK\r\n%s\r\nTo: %s\r\nContact: <sip:uas@%s:%d>\r\nContent-Type: application/sdp\r\n"
                     "Content-Length: %d\r\n\r\n%s" % (hdrs(m), to, HOST, PORT, len(sdp), sdp))
-            s.sendto(resp.encode(), addr); answered = answered or time.time()
+            s.sendto(resp.encode().replace(b"\r\nTo: %s\r\n" % to.encode(), b"\r\nTo: %s\r\n" % (to if ";tag=" in to else to + ";tag=uas1").encode()), addr)
+            answered = answered or time.time()
         elif meth in ("BYE", "OPTIONS", "UPDATE", "ACK"):
             if meth != "ACK":
                 s.sendto(("SIP/2.0 200 OK\r\n%s\r\nTo: %s\r\nContent-Length: 0\r\n\r\n" % (hdrs(m), to)).encode(), addr)
