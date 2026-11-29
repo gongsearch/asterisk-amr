@@ -392,6 +392,11 @@ static struct ast_format *amr_getjoint(const struct ast_format *format1, const s
 	struct amr_attr *attr_res;
 	struct ast_format *jointformat = NULL;
 
+	/*
+	 * 2026-11-29: octet-align, crc, robust-sorting and interleaving are converted per call leg
+	 * by res_rtp_asterisk (include/asterisk/amr.h), so any combination is accepted. In SDP the
+	 * answer echoes the offer's parameters (the joint format keeps the explicit attributes).
+	 */
 	if (!attr1) {
 		attr1 = &default_amr_attr;
 	}
@@ -461,7 +466,7 @@ static struct ast_format *amr_getjoint(const struct ast_format *format1, const s
 static struct ast_format_interface amr_interface = {
 	.format_destroy = amr_destroy,
 	.format_clone = amr_clone,
-	.format_cmp = NULL,
+	.format_cmp = NULL, /* 2026-11-29: same codec = same canonical frames, see amr.h */
 	.format_get_joint = amr_getjoint,
 	.format_attribute_set = NULL,
 	.format_parse_sdp_fmtp = amr_parse_sdp_fmtp,

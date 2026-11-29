@@ -30,9 +30,21 @@
 #include "asterisk/slin.h"
 #include "ex_amr.h"
 
+/* 2026-11-29: decoder handles multi-frame packets, redundancy (max-red), malformed packets and packet loss */
+#define AMR_MAX_CONCEAL 5 /* lost frames (100 ms) we conceal at most per gap */
+
 struct amr_coder_pvt {
 	void *state; /* May be encoder or decoder */
 	unsigned int frames;
+	/* decoder only: loss/redundancy tracking */
+	int have_seq;
+	unsigned short last_seq;
+	int last_nframes;
+	int have_ts;
+	long next_ts; /* ms, timestamp of the next frame we expect */
+	unsigned int bad_packets;
+	int have_last;
+	unsigned char last_frame[1 + 61]; /* last good frame (storage format), repeated for short losses */
 	int16_t buf[BUFFER_SAMPLES];
 };
 
@@ -78,6 +90,11 @@ static int amrtolin_new(struct ast_trans_pvt *pvt)
 	}
 
 	apvt->frames = 0;
+	apvt->have_seq = 0;
+	apvt->last_nframes = 1;
+	apvt->have_ts = 0;
+	apvt->bad_packets = 0;
+	apvt->have_last = 0;
 	ast_debug(3, "Created decoder (AMR -> %d) %p\n", sample_rate, apvt);
 
 	return 0;
@@ -108,7 +125,7 @@ static struct ast_frame *lintoamr_frameout(struct ast_trans_pvt *pvt)
 	struct amr_attr *attr = ast_format_get_attribute_data(pvt->f.subclass.format);
 	const int dtx = attr ? attr->vad : 0;
 	const int mode = attr ? attr->mode_current : 0;
-	const int aligned = attr ? attr->octet_align : 0;
+	const int aligned = 0; /* 2026-11-29: canonical form inside Asterisk, see include/asterisk/amr.h */
 
 	while (pvt->samples >= frame_size) {
 		struct ast_frame *current;
@@ -185,65 +202,150 @@ static struct ast_frame *lintoamr_frameout(struct ast_trans_pvt *pvt)
 	return result;
 }
 
+static void amr_decode_one(struct ast_trans_pvt *pvt, const unsigned char *storage)
+{
+	struct amr_coder_pvt *apvt = pvt->pvt;
+	const unsigned int sample_rate = pvt->t->dst_codec.sample_rate;
+	const unsigned int frame_size = sample_rate / 50;
+	const int bad_frame = 0; /* ignored by underlying API anyway */
+
+	if (8000 == sample_rate) {
+		Decoder_Interface_Decode(apvt->state, storage, pvt->outbuf.i16 + pvt->samples, bad_frame);
+	} else {
+		D_IF_decode(apvt->state, storage, pvt->outbuf.i16 + pvt->samples, bad_frame);
+	}
+	pvt->samples += frame_size;
+	pvt->datalen += frame_size * 2;
+}
+
+static void amr_conceal_one(struct ast_trans_pvt *pvt, int run)
+{
+	struct amr_coder_pvt *apvt = pvt->pvt;
+	const int wideband = (16000 == pvt->t->dst_codec.sample_rate);
+	unsigned char storage[1 + 61];
+
+	if (apvt->have_last && run < 2) {
+		memcpy(storage, apvt->last_frame, sizeof(storage));
+	} else {
+		storage[0] = (wideband ? AMR_FT_SPEECH_LOST : AMR_FT_NO_DATA) << 3;
+	}
+	amr_decode_one(pvt, storage);
+}
+
 static int amrtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 {
 	struct amr_coder_pvt *apvt = pvt->pvt;
 	const unsigned int sample_rate = pvt->t->dst_codec.sample_rate;
 	const unsigned int frame_size = sample_rate / 50;
-
+	const int wideband = (16000 == sample_rate);
 	struct amr_attr *attr = ast_format_get_attribute_data(f->subclass.format);
-	const int aligned = attr ? attr->octet_align : 0;
-	const unsigned char mode_next = *(unsigned char *) f->data.ptr >> 4;
-	const int bad_frame = 0; /* ignored by underlying API anyway */
-	unsigned char temp[f->datalen];
-	unsigned char *in = f->data.ptr;
+	const struct amr_cfg canonical = { 0, };
+	const int has_ts = ast_test_flag(f, AST_FRFLAG_HAS_TIMING_INFO);
+	struct amr_frame fr[AMR_MAX_FRAMES];
+	unsigned char storage[1 + 61];
+	unsigned int cmr = 15, ill, ilp;
+	int n, i, lost = 0, run = 0;
 
-	if (attr) {
-		if (8000 == sample_rate && mode_next <= 7) {
-			attr->mode_current = mode_next;
-		} else if (16000 == sample_rate && mode_next <= 8) {
-			attr->mode_current = mode_next;
-		}
+	if (!f->datalen || !f->data.ptr) {
+		return 0;
 	}
 
-	/* 
-	 * Decoders expect the "MIME storage format" (RFC 4867 chapter 5) which is
-	 * octet aligned. On the other hand, the "RTP payload format" (chapter 4)
-	 * is prefixed with a change-mode request (CMR; 1 byte in octet-aligned
-	 * mode). Therefore, we do +1 to jump over the first byte.
+	/* the payload is in the canonical form (res_rtp_asterisk converts the call leg's packing) */
+	n = amr_unpack(f->data.ptr, f->datalen, wideband, &canonical, &cmr, &ill, &ilp, fr, AMR_MAX_FRAMES);
+	if (n < 0) {
+		if (apvt->bad_packets++ % 500 == 0) {
+			ast_log(LOG_WARNING, "malformed %s RTP payload (%d bytes, %s), treated as lost (%u so far)\n",
+				wideband ? "AMR-WB" : "AMR", f->datalen, "canonical", apvt->bad_packets);
+		}
+	} else if (attr && cmr <= (wideband ? 8 : 7)) {
+		attr->mode_current = cmr; /* change-mode request for our encoder */
+	}
+
+	/*
+	 * packet loss and reordering, from the RTP sequence number; only for frames from RTP
+	 * (the sample frames of the translator cost calculation all carry seqno 0)
 	 */
+	if (has_ts && apvt->have_seq) {
+		const short d = (short) ((unsigned short) f->seqno - apvt->last_seq);
 
-	if (aligned) {
-		in++;
-	} else {
-		const int another = ((in[0] >> 3) & 0x01);
-		const int type    = ((in[0] << 1 | in[1] >> 7) & 0x0f);
-		const int quality = ((in[1] >> 6) & 0x01);
-		unsigned int i;
-
-		/* shift in place, 2 bits */
-		for (i = 1; i < (f->datalen - 1); i++) {
-			temp[i] = ((in[i] << 2) | (in[i + 1] >> 6));
+		if (d <= 0 && d > -100) {
+			return 0; /* duplicate or late packet: its time has passed */
 		}
-		temp[f->datalen - 1] = in[f->datalen - 1] << 2;
-		/* restore first byte: [F| FT |Q] */
-		temp[0] = ((another << 7) | (type << 3) | (quality << 2));
-		in = temp;
+		if (d > 1 && d <= 1 + AMR_MAX_CONCEAL) {
+			lost = (d - 1) * apvt->last_nframes;
+		}
+	}
+	if (has_ts) {
+		apvt->have_seq = 1;
+		apvt->last_seq = f->seqno;
+	}
+	if (n < 0) {
+		lost += apvt->last_nframes;
 	}
 
-	if ((apvt->frames == 0) && (in[0] & 0x80)) {
-		apvt->frames = 1;
-		ast_log(LOG_WARNING, "multiple frames per packet were not tested\n");
+	if (n > 0 && has_ts && apvt->have_ts) {
+		const long gap = (f->ts - apvt->next_ts) / 20;
+
+		if (gap < -(AMR_MAX_FRAMES + 5) || gap > 3000) {
+			apvt->have_ts = 0; /* timestamp jump (new stream): resync */
+		} else if (lost > gap) {
+			lost = gap > 0 ? gap : 0; /* redundant copies of the lost frames are in this packet */
+		}
+	}
+	if (lost > AMR_MAX_CONCEAL) {
+		lost = AMR_MAX_CONCEAL;
 	}
 
-	if (8000 == sample_rate) {
-		Decoder_Interface_Decode(apvt->state, in, pvt->outbuf.i16 + pvt->datalen, bad_frame);
-	} else if (16000 == sample_rate) {
-		D_IF_decode(apvt->state, in, pvt->outbuf.i16 + pvt->datalen, bad_frame);
+	/*
+	 * conceal lost frames: repeat the last good frame for up to 40 ms, then let the decoder
+	 * mute. The concealment of OpenCORE itself attenuates the following good frames for a long
+	 * time (measured with a 1 kHz tone: -0.7 dB at 2 % loss, -8 dB at 14 % loss).
+	 * Frames marked lost inside a packet (SPEECH_LOST, NO_DATA with Q=0 from de-interleaving,
+	 * and frames with Q=0, e.g. a failed frame CRC) are concealed the same way.
+	 */
+	for (i = 0; i < lost; i++) {
+		if (pvt->samples + frame_size > pvt->t->buffer_samples) {
+			break;
+		}
+		amr_conceal_one(pvt, run++);
+		if (apvt->have_ts) {
+			apvt->next_ts += 20;
+		}
 	}
 
-	pvt->samples += frame_size;
-	pvt->datalen += frame_size * 2;
+	for (i = 0; i < n; i++) {
+		const long ts = f->ts + 20 * i;
+		const int is_lost = fr[i].ft == AMR_FT_SPEECH_LOST || !fr[i].q;
+
+		if (has_ts && apvt->have_ts && ts < apvt->next_ts - 10) {
+			continue; /* redundant copy of a frame we already decoded */
+		}
+		if (pvt->samples + frame_size > pvt->t->buffer_samples) {
+			ast_log(LOG_WARNING, "AMR decoder: out of buffer space, %d frames dropped\n", n - i);
+			break;
+		}
+		if (is_lost) {
+			amr_conceal_one(pvt, run++);
+		} else {
+			run = 0;
+			amr_storage_frame(&fr[i], storage);
+			if (!wideband && fr[i].ft >= 9 && fr[i].ft <= 11) {
+				storage[0] = AMR_FT_NO_DATA << 3; /* SID of GSM-EFR/TDMA/PDC: not decodable here */
+			}
+			amr_decode_one(pvt, storage);
+			if (fr[i].ft != AMR_FT_NO_DATA) {
+				memcpy(apvt->last_frame, storage, sizeof(storage));
+				apvt->have_last = 1;
+			}
+		}
+		if (has_ts) {
+			apvt->next_ts = ts + 20;
+			apvt->have_ts = 1;
+		}
+	}
+	if (n > 0) {
+		apvt->last_nframes = n;
+	}
 
 	return 0;
 }

@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Local AMR-WB negotiation/decoder test against a running Asterisk, as a PJSIP endpoint.
+Environment: AMR_TEST_HOST (Asterisk IP, also the local bind address), AMR_TEST_USER (endpoint/auth user),
+AMR_TEST_PASSWORD (or AMR_TEST_AUTH_SECTION, read from /etc/asterisk/pjsip.conf), AMR_TEST_PORT (5060).
+usage: sip_amr_test.py <exten> <variant: be|oa|crc|robust|il|all|both> [<pktfile|recv:FILE> <ptime ms> <drop every n-th packet (0=none)>]
+The password is never printed."""
+import hashlib, os, random, re, socket, struct, sys, time
+
+EXT, VAR = sys.argv[1], sys.argv[2]
+PKT = sys.argv[3] if len(sys.argv) > 3 else None
+PTIME = int(sys.argv[4]) if PKT else 20
+DROP = int(sys.argv[5]) if PKT else 0
+USER = os.environ.get("AMR_TEST_USER", "amrtest")
+HOST = os.environ.get("AMR_TEST_HOST", "127.0.0.1")
+PORT = int(os.environ.get("AMR_TEST_PORT", "5060"))
+PASSWORD = os.environ.get("AMR_TEST_PASSWORD")
+if not PASSWORD:
+    conf = open("/etc/asterisk/pjsip.conf").read()
+    sec = conf.split("[%s]" % os.environ.get("AMR_TEST_AUTH_SECTION", "auth" + USER), 1)[1].split("\n[", 1)[0]
+    PASSWORD = re.search(r"^\s*password\s*=\s*(\S+)", sec, re.M).group(1)
+md5 = lambda x: hashlib.md5(x.encode()).hexdigest()
+
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((HOST, 0)); LPORT = s.getsockname()[1]; s.settimeout(1)
+r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); r.bind((HOST, 0)); RTP = r.getsockname()[1]
+tag = "%08x" % random.getrandbits(32); cid = "%08x@amrtest" % random.getrandbits(32)
+uri = "sip:%s@%s" % (EXT, HOST)
+
+M = {"be": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\n"),
+     "oa": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1\r\n"),
+     "crc": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1;crc=1\r\n"),
+     "robust": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1;robust-sorting=1\r\n"),
+     "il": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1;interleaving=12\r\n"),
+     "all": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1;crc=1;robust-sorting=1;interleaving=12\r\n"),
+     "both": ("96 97 9", "a=rtpmap:96 AMR-WB/16000\r\na=rtpmap:97 AMR-WB/16000\r\na=fmtp:97 octet-align=1\r\n")}[VAR]
+SDP = ("v=0\r\no=- 1 1 IN IP4 {h}\r\ns=-\r\nc=IN IP4 {h}\r\nt=0 0\r\nm=audio {p} RTP/AVP {pts} 101\r\n{a}"
+       "a=rtpmap:9 G722/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:{pt}\r\na=sendrecv\r\n").format(
+    h=HOST, p=RTP, pts=M[0], a=M[1], pt=PTIME)
+
+def send(m): s.sendto(m.encode(), (HOST, PORT))
+
+def recv(t=5):
+    end = time.time() + t
+    while time.time() < end:
+        try: d = s.recv(65535).decode(errors="replace")
+        except socket.timeout: continue
+        if d.startswith("SIP/2.0"): return d
+        hdr = "\r\n".join(l for l in d.split("\r\n") if re.match(r"(Via|From|To|Call-ID|CSeq):", l, re.I))
+        send("SIP/2.0 200 OK\r\n%s\r\nContent-Length: 0\r\n\r\n" % hdr)
+    return None
+
+def invite(cseq, extra=""):
+    br = "z9hG4bK%08x" % random.getrandbits(32)
+    send("INVITE %s SIP/2.0\r\nVia: SIP/2.0/UDP %s:%d;branch=%s;rport\r\nMax-Forwards: 70\r\nFrom: <sip:%s@%s>;tag=%s\r\n"
+         "To: <%s>\r\nCall-ID: %s\r\nCSeq: %d INVITE\r\nContact: <sip:%s@%s:%d>\r\n%sContent-Type: application/sdp\r\n"
+         "Content-Length: %d\r\n\r\n%s" % (uri, HOST, LPORT, br, USER, HOST, tag, uri, cid, cseq, USER, HOST, LPORT, extra, len(SDP), SDP))
+    return br
+
+def ack_err(resp, cseq, br):
+    to = re.search(r"^To:\s*(.*)$", resp, re.M | re.I).group(1).strip()
+    send("ACK %s SIP/2.0\r\nVia: SIP/2.0/UDP %s:%d;branch=%s;rport\r\nMax-Forwards: 70\r\nFrom: <sip:%s@%s>;tag=%s\r\n"
+         "To: %s\r\nCall-ID: %s\r\nCSeq: %d ACK\r\nContent-Length: 0\r\n\r\n" % (uri, HOST, LPORT, br, USER, HOST, tag, to, cid, cseq))
+
+def dialog(method, r200, cseq):
+    hdr = r200.split("\r\n\r\n", 1)[0]
+    to = re.search(r"^(?:To|t):\s*(.*)$", hdr, re.M | re.I).group(1).strip()
+    ruri = re.search(r"^(?:Contact|m):[^<]*<([^>]+)>", hdr, re.M | re.I).group(1)
+    rr = []
+    for l in re.findall(r"^Record-Route:\s*(.*)$", hdr, re.M | re.I): rr += re.findall(r"<[^>]+>", l)
+    route = "".join("Route: %s\r\n" % x for x in reversed(rr))
+    send("%s %s SIP/2.0\r\nVia: SIP/2.0/UDP %s:%d;branch=z9hG4bK%08x;rport\r\nMax-Forwards: 70\r\n%sFrom: <sip:%s@%s>;tag=%s\r\n"
+         "To: %s\r\nCall-ID: %s\r\nCSeq: %d %s\r\nContent-Length: 0\r\n\r\n" % (method, ruri, HOST, LPORT, random.getrandbits(32),
+                                                                          route, USER, HOST, tag, to, cid, cseq, method))
+
+br = invite(1); a = recv()
+while a and a.split()[1] == "100": a = recv()
+cseq = 1
+if a and a.split()[1] in ("401", "407"):
+    ack_err(a, 1, br)
+    h = re.search(r'^(WWW|Proxy)-Authenticate:\s*Digest (.*)$', a, re.M | re.I)
+    p = dict(re.findall(r'(\w+)="?([^",]*)"?', h.group(2)))
+    ha1 = md5("%s:%s:%s" % (USER, p["realm"], PASSWORD)); ha2 = md5("INVITE:%s" % uri); cn = "%08x" % random.getrandbits(32)
+    resp = md5("%s:%s:00000001:%s:auth:%s" % (ha1, p["nonce"], cn, ha2)) if "qop" in p else md5("%s:%s:%s" % (ha1, p["nonce"], ha2))
+    q = ', qop=auth, nc=00000001, cnonce="%s"' % cn if "qop" in p else ""
+    auth = '%s: Digest username="%s", realm="%s", nonce="%s", uri="%s", response="%s", algorithm=MD5%s\r\n' % (
+        "Authorization" if h.group(1).lower() == "www" else "Proxy-Authorization", USER, p["realm"], p["nonce"], uri, resp, q)
+    cseq = 2; br = invite(2, auth); a = recv()
+while a and a.split()[1].startswith("1"): a = recv()
+if not a or a.split()[1] != "200":
+    print("call result:", a.split("\r\n")[0] if a else "timeout")
+    if a: ack_err(a, cseq, br)
+    sys.exit(1)
+body = a.split("\r\n\r\n", 1)[1]
+print("ANSWER:", " | ".join(l for l in body.split("\r\n") if l.startswith(("m=", "a=rtpmap", "a=fmtp"))))
+dialog("ACK", a, cseq)
+if PKT and PKT.startswith("recv:"):
+    out = open(PKT[5:], "wb"); r.settimeout(0.2); end = time.time() + 4; cnt = 0
+    while time.time() < end:
+        try: d = r.recv(2048)
+        except socket.timeout: continue
+        if len(d) > 12 and (d[1] & 0x7f) < 100:
+            pl = d[12 + 4 * (d[0] & 0x0f):]; out.write(struct.pack(">HI", len(pl), cnt)); out.write(pl); cnt += 1
+    out.close(); print("RTP received: %d packets" % cnt)
+elif PKT:
+    rport = int(re.search(r"^m=audio (\d+)", body, re.M).group(1))
+    rhost = re.search(r"^c=IN IP4 (\S+)", body, re.M).group(1)
+    pts = re.search(r"^m=audio \d+ RTP/AVP ([\d ]+)", body, re.M).group(1).split()
+    pt = int(next(x for x in pts if re.search(r"a=rtpmap:%s AMR-WB" % x, body)))
+    data = open(PKT, "rb").read(); off = 0; seq = random.randint(0, 60000); ts = random.randint(0, 1 << 30)
+    ssrc = random.getrandbits(32); idx = sent = 0; t0 = time.time()
+    while off < len(data):
+        n, fidx = struct.unpack(">HI", data[off:off + 6]); pl = data[off + 6:off + 6 + n]; off += 6 + n
+        if not (DROP and idx % DROP == 3):
+            r.sendto(struct.pack(">BBHII", 0x80, pt | (0x80 if idx == 0 else 0), seq & 0xffff, (ts + 320 * fidx) & 0xffffffff, ssrc) + pl, (rhost, rport))
+            sent += 1
+        seq += 1; idx += 1
+        time.sleep(max(0, t0 + idx * PTIME / 1000 - time.time()))
+    print("RTP: %d packets, %d sent, %d dropped, pt %d" % (idx, sent, idx - sent, pt))
+    time.sleep(0.5)
+else:
+    time.sleep(1)
+dialog("BYE", a, cseq + 1)
+b = recv(3)
+while b and not re.search(r"^CSeq:\s*\d+\s+BYE", b, re.M | re.I): b = recv(3)
+print("BYE:", b.split("\r\n")[0] if b else "no answer")

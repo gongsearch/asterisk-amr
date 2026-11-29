@@ -1,6 +1,8 @@
---- include/asterisk/format_cache.h	(Asterisk 13.10.0)
+--- include/asterisk/format_cache.h	(Asterisk 24.0.0)
 +++ include/asterisk/format_cache.h	(working copy)
-@@ -226,2 +226,12 @@
+@@ -247,6 +247,16 @@
+ extern struct ast_format *ast_format_silk24;
+ 
  /*!
 + * \brief Built-in cached AMR format.
 + */
@@ -13,13 +15,37 @@
 +
 +/*!
   * \brief Initialize format cache support within the core.
---- main/codec_builtin.c	(Asterisk 13.10.0)
+  *
+  * \retval 0 success
+--- main/codec_builtin.c	(Asterisk 24.0.0)
 +++ main/codec_builtin.c	(working copy)
-@@ -774,2 +774,50 @@
+@@ -30,6 +30,7 @@
+ #include "asterisk.h"
  
+ #include "asterisk/ilbc.h"
++#include "asterisk/amr.h"
+ #include "asterisk/logger.h"
+ #include "asterisk/astobj2.h"
+ #include "asterisk/codec.h"
+@@ -925,6 +926,66 @@
+ 	.samples_count = silk_samples
+ };
+ 
++/* 2026-11-29: count the frames of multi-frame packets (ptime > 20, redundancy) */
++static int amr_frames(struct ast_frame *frame, int wideband)
++{
++	/* canonical form inside Asterisk (include/asterisk/amr.h) */
++	const struct amr_cfg canonical = { 0, };
++	struct amr_frame fr[AMR_MAX_FRAMES];
++	unsigned int cmr, ill, ilp;
++	int n = amr_unpack(frame->data.ptr, frame->datalen, wideband, &canonical, &cmr, &ill, &ilp, fr, AMR_MAX_FRAMES);
++
++	return n > 0 ? n : 1;
++}
++
 +static int amr_samples(struct ast_frame *frame)
 +{
-+	return 160;
++	return 160 * amr_frames(frame, 0);
 +}
 +
 +static int amr_length(unsigned int samples)
@@ -43,7 +69,7 @@
 +
 +static int amrwb_samples(struct ast_frame *frame)
 +{
-+	return 320;
++	return 320 * amr_frames(frame, 1);
 +}
 +
 +static int amrwb_length(unsigned int samples)
@@ -66,15 +92,23 @@
 +};
 +
  #define CODEC_REGISTER_AND_CACHE(codec) \
-@@ -806,2 +854,5 @@
-
+ 	({ \
+ 		int __res_ ## __LINE__ = 0; \
+@@ -957,6 +1018,9 @@
+ {
+ 	int res = 0;
+ 
 +	res |= CODEC_REGISTER_AND_CACHE(amr);
 +	res |= CODEC_REGISTER_AND_CACHE(amrwb);
 +
+ 	res |= CODEC_REGISTER_AND_CACHE(codec2);
  	res |= CODEC_REGISTER_AND_CACHE(g723);
---- main/format_cache.c	(Asterisk 13.10.0)
+ 	res |= CODEC_REGISTER_AND_CACHE(ulaw);
+--- main/format_cache.c	(Asterisk 24.0.0)
 +++ main/format_cache.c	(working copy)
-@@ -220,2 +220,12 @@
+@@ -226,6 +226,16 @@
+ struct ast_format *ast_format_codec2;
+ 
  /*!
 + * \brief Built-in cached AMR format.
 + */
@@ -87,30 +121,328 @@
 +
 +/*!
   * \brief Built-in cached t140 format.
-@@ -294,2 +304,5 @@
-
+  */
+ struct ast_format *ast_format_t140;
+@@ -313,6 +323,9 @@
+ 	ao2_cleanup(formats);
+ 	formats = NULL;
+ 
 +	ao2_replace(ast_format_amr, NULL);
 +	ao2_replace(ast_format_amrwb, NULL);
 +
  	ao2_replace(ast_format_g723, NULL);
-@@ -406,2 +419,6 @@
+ 	ao2_replace(ast_format_ulaw, NULL);
+ 	ao2_replace(ast_format_alaw, NULL);
+@@ -432,6 +445,10 @@
+ 		ao2_replace(ast_format_g719, format);
+ 	} else if (!strcmp(name, "opus")) {
  		ao2_replace(ast_format_opus, format);
 +	} else if (!strcmp(name, "amr")) {
 +		ao2_replace(ast_format_amr, format);
 +	} else if (!strcmp(name, "amrwb")) {
 +		ao2_replace(ast_format_amrwb, format);
  	} else if (!strcmp(name, "jpeg")) {
---- main/rtp_engine.c	(Asterisk 13.10.0)
+ 		ao2_replace(ast_format_jpeg, format);
+ 	} else if (!strcmp(name, "png")) {
+--- main/rtp_engine.c	(Asterisk 24.0.0)
 +++ main/rtp_engine.c	(working copy)
-@@ -2201,2 +2201,5 @@
+@@ -3989,6 +3989,9 @@
+ 	set_next_mime_type(ast_format_vp8, 0,  "video", "VP8", 90000);
+ 	set_next_mime_type(ast_format_vp9, 0, "video", "VP9", 90000);
  
 +	set_next_mime_type(ast_format_amr, 0,  "audio", "AMR", 8000);
 +	set_next_mime_type(ast_format_amrwb, 0,  "audio", "AMR-WB", 16000);
 +
-	/* Define the static rtp payload mappings */
-@@ -2244,2 +2247,5 @@
- 	add_static_payload(107, ast_format_opus, 0);
+ 	/* Define the static rtp payload mappings */
+ 	add_static_payload(0, ast_format_ulaw, 0);
+ 	#ifdef USE_DEPRECATED_G726
+@@ -4032,6 +4035,9 @@
+ 	add_static_payload(109, ast_format_h265, 0);
+ 
+ 	add_static_payload(110, ast_format_speex, 0);
 +
 +	add_static_payload(-1, ast_format_amr, 0);
 +	add_static_payload(-1, ast_format_amrwb, 0);
+ 	add_static_payload(111, ast_format_g726, 0);
+ 	add_static_payload(112, ast_format_g726_aal2, 0);
  
+--- res/res_rtp_asterisk.c	(Asterisk 24.0.0)
++++ res/res_rtp_asterisk.c	(working copy)
+@@ -86,6 +86,7 @@
+ #include "asterisk/unaligned.h"
+ #include "asterisk/module.h"
+ #include "asterisk/rtp_engine.h"
++#include "asterisk/amr.h"
+ #include "asterisk/smoother.h"
+ #include "asterisk/uuid.h"
+ #include "asterisk/test.h"
+@@ -389,7 +390,10 @@
+ } optional_ts;
+ 
+ /*! \brief RTP session description */
++struct amr_rx; /* 2026-11-29: AMR/AMR-WB de-interleaving, see amr_rtp_rx() */
++
+ struct ast_rtp {
++	struct amr_rx *amr_rx;
+ 	int s;
+ 	/*! \note The f.subclass.format holds a ref. */
+ 	struct ast_frame f;
+@@ -4450,6 +4454,7 @@
+ 
+ 	/* Finally destroy ourselves */
+ 	rtp->owner = NULL;
++	ast_free(rtp->amr_rx);
+ 	ast_free(rtp);
+ 
+ 	return 0;
+@@ -5279,6 +5284,176 @@
+ }
+ 
+ /*! \pre instance is locked */
++/*
++ * 2026-11-29: AMR/AMR-WB payload conversion. Inside Asterisk the payload is always in the
++ * canonical form of include/asterisk/amr.h (bandwidth-efficient, time order, no CRC/sorting/
++ * interleaving); here it is converted from/to the configuration negotiated for this call leg.
++ */
++#define AMR_RX_SLOTS 64
++
++struct amr_rx {
++	int have_next;
++	unsigned int next_ts;       /* RTP timestamp of the next frame to deliver */
++	unsigned short seq_out;     /* sequence numbers of the delivered (de-interleaved) packets */
++	int window;                 /* frames per interleaving group of the last packet */
++	int highest;                /* highest occupied slot, -1 if empty */
++	unsigned char present[AMR_RX_SLOTS];
++	struct amr_frame slot[AMR_RX_SLOTS];
++	unsigned char buf[AST_FRIENDLY_OFFSET + 1100];
++};
++
++static int amr_format(struct ast_format *format, int *wideband)
++{
++	const char *name;
++
++	if (!format) {
++		return 0;
++	}
++	name = ast_format_get_codec_name(format);
++	if (!strcmp(name, "amrwb")) {
++		*wideband = 1;
++		return 1;
++	}
++	if (!strcmp(name, "amr")) {
++		*wideband = 0;
++		return 1;
++	}
++	return 0;
++}
++
++static void amr_rx_shift(struct amr_rx *rx, unsigned int fs)
++{
++	memmove(rx->present, rx->present + 1, AMR_RX_SLOTS - 1);
++	memmove(rx->slot, rx->slot + 1, (AMR_RX_SLOTS - 1) * sizeof(rx->slot[0]));
++	rx->present[AMR_RX_SLOTS - 1] = 0;
++	rx->next_ts += fs;
++	if (rx->highest >= 0) {
++		rx->highest--;
++	}
++}
++
++/*
++ * Convert a received AMR payload (rtp->f) into the canonical form.
++ * Returns 0 to deliver rtp->f, 1 to deliver nothing for this packet.
++ */
++static int amr_rtp_rx(struct ast_rtp *rtp, int wideband, const struct amr_cfg *cfg, unsigned int *timestamp)
++{
++	const struct amr_cfg canonical = { 0, };
++	const unsigned int fs = wideband ? 320 : 160; /* RTP clock = sample rate */
++	struct amr_cfg c = *cfg;
++	struct amr_frame fr[AMR_MAX_FRAMES], out[AMR_MAX_FRAMES];
++	unsigned int cmr, ill, ilp, out_ts;
++	struct amr_rx *rx;
++	int n, i, nout = 0;
++	size_t len;
++
++	if (amr_cfg_canonical(&c)) {
++		return 0; /* bandwidth-efficient: already canonical */
++	}
++	n = amr_unpack(rtp->f.data.ptr, rtp->f.datalen, wideband, &c, &cmr, &ill, &ilp, fr, AMR_MAX_FRAMES);
++	if (n < 0) {
++		return 1; /* malformed: the decoder sees a gap and conceals it */
++	}
++	if (!c.interleaving) {
++		len = amr_pack(rtp->f.data.ptr, rtp->f.datalen, wideband, &canonical, cmr, 0, 0, fr, n);
++		if (!len) {
++			return 1;
++		}
++		rtp->f.datalen = len;
++		return 0;
++	}
++
++	/* interleaving (RFC 4867 4.4.1): frame j of this packet is at timestamp + j * (ILL + 1) frames */
++	if (!rtp->amr_rx && !(rtp->amr_rx = ast_calloc(1, sizeof(*rtp->amr_rx)))) {
++		return 1;
++	}
++	rx = rtp->amr_rx;
++	if (!rx->have_next || (int) (*timestamp - rx->next_ts) >= (int) (AMR_RX_SLOTS * fs)
++		|| (int) (*timestamp - rx->next_ts) < -(int) (AMR_RX_SLOTS * fs)) {
++		memset(rx->present, 0, sizeof(rx->present));
++		rx->have_next = 1;
++		rx->next_ts = *timestamp;
++		rx->highest = -1;
++	}
++	for (i = 0; i < n; i++) {
++		const int idx = (int) (*timestamp + i * (ill + 1) * fs - rx->next_ts) / (int) fs;
++
++		if (idx < 0 || idx >= AMR_RX_SLOTS) {
++			continue; /* too late (already delivered or concealed) or too far ahead */
++		}
++		rx->slot[idx] = fr[i];
++		rx->present[idx] = 1;
++		if (idx > rx->highest) {
++			rx->highest = idx;
++		}
++	}
++	rx->window = n * (ill + 1);
++
++	/* deliver the frames that are complete in time order; a gap is lost once a later group has started */
++	out_ts = rx->next_ts;
++	while (nout < AMR_MAX_FRAMES && rx->highest >= 0) {
++		if (rx->present[0]) {
++			out[nout++] = rx->slot[0];
++		} else if (rx->highest >= rx->window) {
++			memset(&out[nout], 0, sizeof(out[nout]));
++			out[nout].ft = wideband ? AMR_FT_SPEECH_LOST : AMR_FT_NO_DATA; /* q = 0: lost */
++			nout++;
++		} else {
++			break;
++		}
++		amr_rx_shift(rx, fs);
++	}
++	if (!nout) {
++		return 1;
++	}
++	len = amr_pack(rx->buf + AST_FRIENDLY_OFFSET, sizeof(rx->buf) - AST_FRIENDLY_OFFSET, wideband, &canonical,
++		cmr, 0, 0, out, nout);
++	if (!len) {
++		return 1;
++	}
++	rtp->f.data.ptr = rx->buf + AST_FRIENDLY_OFFSET;
++	rtp->f.offset = AST_FRIENDLY_OFFSET;
++	rtp->f.datalen = len;
++	rtp->f.seqno = rx->seq_out++; /* delivered packets are gap-free; losses are marked per frame */
++	*timestamp = out_ts;
++	return 0;
++}
++
++/*
++ * Payload configuration of this call leg for an RTP payload type (tx numbering). It comes from the
++ * tx mapping, which holds the format parsed from the peer's SDP (its offer, or its answer); the rx
++ * mapping can still hold the format of our own offer. RFC 4867 8.3.1 makes the parameters the same
++ * in both directions; using the peer's declaration also works with peers that change them.
++ */
++static int amr_leg_cfg(struct ast_rtp_instance *instance, int code, int *wideband, struct amr_cfg *c)
++{
++	struct ast_format *format = code < 0 ? NULL
++		: ast_rtp_codecs_get_payload_format(ast_rtp_instance_get_codecs(instance), code);
++	int res = 0;
++
++	if (format) {
++		if (amr_format(format, wideband)) {
++			amr_cfg_get(ast_format_get_attribute_data(format), c);
++			res = 1;
++		}
++		ao2_ref(format, -1);
++	}
++	return res;
++}
++
++/* the same for a received format (rx numbering): look up the tx payload type of the codec */
++static int amr_leg_cfg_rx(struct ast_rtp_instance *instance, struct ast_format *format, int *wideband, struct amr_cfg *c)
++{
++	if (!amr_format(format, wideband)) {
++		return 0;
++	}
++	if (!amr_leg_cfg(instance, ast_rtp_codecs_payload_code_tx(ast_rtp_instance_get_codecs(instance), 1, format, 0),
++			wideband, c)) {
++		amr_cfg_get(ast_format_get_attribute_data(format), c);
++	}
++	return 1;
++}
++
+ static int rtp_raw_write(struct ast_rtp_instance *instance, struct ast_frame *frame, int codec)
+ {
+ 	struct ast_rtp *rtp = ast_rtp_instance_get_data(instance);
+@@ -5291,6 +5466,11 @@
+ 	struct ast_rtp_engine_test *test = ast_rtp_instance_get_test(instance);
+ #endif
+ 
++	struct ast_frame amr_tx_frame;
++	unsigned char amr_tx_buf[AST_FRIENDLY_OFFSET + 1100];
++	int amr_wb;
++	struct amr_cfg amr_c;
++
+ 	if (ast_format_cmp(frame->subclass.format, ast_format_g722) == AST_FORMAT_CMP_EQUAL) {
+ 		frame->samples /= 2;
+ 	}
+@@ -5299,6 +5479,25 @@
+ 		return 0;
+ 	}
+ 
++	/* 2026-11-29: AMR/AMR-WB from the canonical form into this leg's payload configuration */
++	if (amr_leg_cfg(instance, codec, &amr_wb, &amr_c) && !amr_cfg_canonical(&amr_c)) {
++		const struct amr_cfg canonical = { 0, };
++		struct amr_frame fr[AMR_MAX_FRAMES];
++		unsigned int cmr, ill, ilp;
++		int n = amr_unpack(frame->data.ptr, frame->datalen, amr_wb, &canonical, &cmr, &ill, &ilp, fr, AMR_MAX_FRAMES);
++		size_t len = n > 0 ? amr_pack(amr_tx_buf + AST_FRIENDLY_OFFSET, sizeof(amr_tx_buf) - AST_FRIENDLY_OFFSET,
++			amr_wb, &amr_c, cmr, 0, 0, fr, n) : 0; /* interleaving: ILL = ILP = 0, valid for any group size */
++
++		if (!len) {
++			return 0;
++		}
++		amr_tx_frame = *frame;
++		amr_tx_frame.data.ptr = amr_tx_buf + AST_FRIENDLY_OFFSET;
++		amr_tx_frame.offset = AST_FRIENDLY_OFFSET;
++		amr_tx_frame.datalen = len;
++		frame = &amr_tx_frame;
++	}
++
+ #ifdef TEST_FRAMEWORK
+ 	if (test && test->send_report) {
+ 		test->send_report = 0;
+@@ -7460,6 +7659,17 @@
+ 		return -1;
+ 	}
+ 
++	/* 2026-11-29: AMR/AMR-WB with different payload configurations: convert through the core */
++	{
++		int wb0, wb1;
++		struct amr_cfg c0, c1;
++
++		if (payload_type->asterisk_format && amr_leg_cfg_rx(instance, payload_type->format, &wb0, &c0)
++			&& amr_leg_cfg(instance1, bridged_payload, &wb1, &c1) && !amr_cfg_equal(&c0, &c1)) {
++			return -1;
++		}
++	}
++
+ 	/*
+ 	 * Even if we are no longer in dtmf, we could still be receiving
+ 	 * re-transmissions of the last dtmf end still.  Feed those to the
+@@ -8262,6 +8472,17 @@
+ 		}
+ 	}
+ 
++	{
++		int amr_wb;
++		struct amr_cfg amr_c;
++
++		/* 2026-11-29: AMR/AMR-WB into the canonical form (include/asterisk/amr.h) */
++		if (amr_leg_cfg_rx(instance, rtp->f.subclass.format, &amr_wb, &amr_c)
++			&& amr_rtp_rx(rtp, amr_wb, &amr_c, &timestamp)) {
++			return AST_LIST_FIRST(&frames) ? AST_LIST_FIRST(&frames) : &ast_null_frame;
++		}
++	}
++
+ 	if (ast_format_get_type(rtp->f.subclass.format) == AST_MEDIA_TYPE_AUDIO) {
+ 		rtp->f.samples = ast_codec_samples_count(&rtp->f);
+ 		if (ast_format_cache_is_slinear(rtp->f.subclass.format)) {
