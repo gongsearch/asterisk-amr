@@ -36,6 +36,8 @@ M = {"be": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\n"),
      "evs": ("97 9", "a=rtpmap:97 EVS/16000\r\n"),
      "evshf": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 hf-only=1\r\n"),
      "evsio": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 evs-mode-switch=1\r\n"),
+     "g722": ("9", ""),
+     "pcma": ("8", "a=rtpmap:8 PCMA/8000\r\n"),
      "phone": ("97 96 9 8 0", "a=rtpmap:97 EVS/16000\r\na=rtpmap:96 AMR-WB/16000\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:0 PCMU/8000\r\n"),
      "evsrf": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 br=13.2;bw=wb;ch-aw-recv=3\r\n"),
      "evsst": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 ch-send=2\r\n"),
@@ -127,14 +129,15 @@ elif PKT:
     rport = int(re.search(r"^m=audio (\d+)", body, re.M).group(1))
     rhost = re.search(r"^c=IN IP4 (\S+)", body, re.M).group(1)
     pts = re.search(r"^m=audio \d+ RTP/AVP ([\d ]+)", body, re.M).group(1).split()
-    pt = int(next(x for x in pts if re.search(r"a=rtpmap:%s (AMR-WB|EVS)/" % x, body)))
+    pt = int(next(x for x in pts if re.search(r"a=rtpmap:%s (%s)/" % (x, {"g722": "G722", "pcma": "PCMA"}.get(VAR, "AMR-WB|EVS")), body)))
+    step = 160 if VAR in ("g722", "pcma") else 320  # RTP clock per 20 ms frame (G.722 uses 8 kHz)
     data = open(PKT, "rb").read(); off = 0; seq = random.randint(0, 60000); ts = random.randint(0, 1 << 30)
     ssrc = random.getrandbits(32); idx = sent = 0; t0 = time.time()
     rxf = open(os.environ["AMR_TEST_RX"], "wb") if os.environ.get("AMR_TEST_RX") else None; rxn = 0; r.setblocking(False)
     while off < len(data):
         n, fidx = struct.unpack(">HI", data[off:off + 6]); pl = data[off + 6:off + 6 + n]; off += 6 + n
         if not (DROP and idx % DROP == 3):
-            r.sendto(struct.pack(">BBHII", 0x80, pt | (0x80 if idx == 0 else 0), seq & 0xffff, (ts + 320 * fidx) & 0xffffffff, ssrc) + pl, (rhost, rport))
+            r.sendto(struct.pack(">BBHII", 0x80, pt | (0x80 if idx == 0 else 0), seq & 0xffff, (ts + step * fidx) & 0xffffffff, ssrc) + pl, (rhost, rport))
             sent += 1
         seq += 1; idx += 1
         recv(0.001)  # answer in-dialog requests (re-INVITE) while sending

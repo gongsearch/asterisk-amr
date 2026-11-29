@@ -8,8 +8,8 @@ PORT, VAR, OUT, SECS = int(sys.argv[1]), sys.argv[2], sys.argv[3], float(sys.arg
 HOST = os.environ.get("AMR_TEST_HOST", "127.0.0.1")
 FMTP = {"be": "", "oa": "octet-align=1", "crc": "octet-align=1;crc=1", "robust": "octet-align=1;robust-sorting=1",
         "il": "octet-align=1;interleaving=12", "all": "octet-align=1;crc=1;robust-sorting=1;interleaving=12",
-        "evs": "", "evshf": "hf-only=1", "g722": "", "evs2": "ch-recv=2"}[VAR]
-CODEC = "EVS/16000" if VAR.startswith("evs") else "G722/8000" if VAR == "g722" else "AMR-WB/16000"
+        "evs": "", "evshf": "hf-only=1", "g722": "", "pcma": "", "evs2": "ch-recv=2"}[VAR]
+CODEC = "EVS/16000" if VAR.startswith("evs") else "G722/8000" if VAR == "g722" else "PCMA/8000" if VAR == "pcma" else "AMR-WB/16000"
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((HOST, PORT)); s.settimeout(0.2)
 r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); r.bind((HOST, 0)); r.settimeout(0.05); RTP = r.getsockname()[1]
 out = open(OUT, "wb"); cnt = 0; end = time.time() + 30; answered = None; pt = None; callid = None; recording = True
