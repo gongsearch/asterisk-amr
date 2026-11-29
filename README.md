@@ -92,8 +92,13 @@ Ported to Asterisk 24 (the original patches apply with offsets; `build_tools.pat
 * **Complete RFC 4867 payload format:** octet-aligned and bandwidth-efficient mode, frame CRC (frames with a CRC mismatch get Q=0 and are concealed), robust sorting, interleaving (de-interleaving buffer; Asterisk itself sends ILL=ILP=0, which is valid for every `interleaving=I`). The SDP answer echoes these parameters unchanged (RFC 4867 8.3.1). The configuration of a call leg is taken from the peer's SDP, which also covers peers that change the parameters in their answer.
 * **Compound payloads** (`ptime` > 20, several frames per packet) are decoded completely, also counted correctly as samples; **redundancy** (`max-red`) is handled by RTP timestamp (frames already played are skipped).
 * **Length checks:** truncated or malformed payloads and reserved frame types are rejected (treated as lost) instead of being read past their end.
+* **Native PLC:** the decoder accepts the interpolated (empty) frames of Asterisk's jitter buffer (`Set(JITTERBUFFER(adaptive)=default)`, module `func_jitterbuffer`) and conceals them, without concealing the same gap twice when the next packet arrives.
 * **Loss concealment:** gaps in the RTP sequence numbers are concealed by repeating the last good frame for up to 40 ms, then the decoder mutes. (The OpenCORE concealment alone attenuated the following good frames: −0.7 dB at 2 % and −8 dB at 14 % packet loss with a test tone.)
 * A pitfall when changing `codec_amr`: the translator cost calculation feeds sample frames without timing information, so all loss/reordering logic only applies to frames from RTP. Load a changed module first in a throw-away instance: `tests/isolated_load.sh`.
+
+### Related
+* [asterisk-evs](https://github.com/gongsearch/asterisk-evs) (branch `asterisk-24`) builds on this branch: 3GPP EVS with the same RTP-layer conversion, and EVS AMR-WB IO <-> AMR-WB without transcoding.
+* [asterisk-codec-align](https://github.com/gongsearch/asterisk-codec-align): a module that re-INVITEs internal call legs to a common codec after bridging, so Asterisk does not transcode when both parties share a codec.
 
 ### What is still missing
 * Multi-channel sessions (`channels` > 1) – Asterisk is mono anyway.

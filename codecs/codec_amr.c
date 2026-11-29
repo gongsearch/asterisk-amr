@@ -43,6 +43,7 @@ struct amr_coder_pvt {
 	int have_ts;
 	long next_ts; /* ms, timestamp of the next frame we expect */
 	unsigned int bad_packets;
+	int plc_frames; /* frames concealed for empty (interpolated) frames since the last packet */
 	int have_last;
 	unsigned char last_frame[1 + 61]; /* last good frame (storage format), repeated for short losses */
 	int16_t buf[BUFFER_SAMPLES];
@@ -247,6 +248,13 @@ static int amrtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	int n, i, lost = 0, run = 0;
 
 	if (!f->datalen || !f->data.ptr) {
+		/* 2026-11-29: native PLC - an interpolated frame of the jitter buffer (JITTERBUFFER()) */
+		if (pvt->samples + frame_size <= pvt->t->buffer_samples) {
+			amr_conceal_one(pvt, apvt->plc_frames++);
+			if (apvt->have_ts) {
+				apvt->next_ts += 20;
+			}
+		}
 		return 0;
 	}
 
@@ -282,6 +290,8 @@ static int amrtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	if (n < 0) {
 		lost += apvt->last_nframes;
 	}
+	lost = lost > apvt->plc_frames ? lost - apvt->plc_frames : 0;
+	apvt->plc_frames = 0;
 
 	if (n > 0 && has_ts && apvt->have_ts) {
 		const long gap = (f->ts - apvt->next_ts) / 20;
@@ -403,6 +413,7 @@ static struct ast_translator amrtolin = {
 	.format = "slin",
 	.newpvt = amrtolin_new,
 	.framein = amrtolin_framein,
+	.native_plc = 1,
 	.destroy = amrtolin_destroy,
 	.sample = amr_sample,
 	.desc_size = sizeof(struct amr_coder_pvt),
@@ -449,6 +460,7 @@ static struct ast_translator amrtolin16 = {
 	.format = "slin16",
 	.newpvt = amrtolin_new,
 	.framein = amrtolin_framein,
+	.native_plc = 1,
 	.destroy = amrtolin_destroy,
 	.sample = amrwb_sample,
 	.desc_size = sizeof(struct amr_coder_pvt),
