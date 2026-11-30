@@ -176,26 +176,29 @@
  #include "asterisk/smoother.h"
  #include "asterisk/uuid.h"
  #include "asterisk/test.h"
-@@ -389,7 +390,10 @@
+@@ -389,7 +390,12 @@
  } optional_ts;
  
  /*! \brief RTP session description */
 +struct amr_rx; /* 2026-11-29: AMR/AMR-WB de-interleaving, see amr_rtp_rx() */
++struct amr_tx; /* 2026-11-30: AMR/AMR-WB sending, see amr_tx_build() */
 +
  struct ast_rtp {
 +	struct amr_rx *amr_rx;
++	struct amr_tx *amr_tx; /* 2026-11-30: sending: several frames per packet, redundancy */
  	int s;
  	/*! \note The f.subclass.format holds a ref. */
  	struct ast_frame f;
-@@ -4450,6 +4454,7 @@
+@@ -4450,6 +4456,8 @@
  
  	/* Finally destroy ourselves */
  	rtp->owner = NULL;
 +	ast_free(rtp->amr_rx);
++	ast_free(rtp->amr_tx);
  	ast_free(rtp);
  
  	return 0;
-@@ -5279,6 +5284,176 @@
+@@ -5279,6 +5287,337 @@
  }
  
  /*! \pre instance is locked */
@@ -207,6 +210,8 @@
 +#define AMR_RX_SLOTS 64
 +
 +struct amr_rx {
++	int have_dedup;          /* 2026-11-30: redundancy without interleaving */
++	unsigned int dedup_next; /* RTP timestamp of the next frame not delivered yet */
 +	int have_next;
 +	unsigned int next_ts;       /* RTP timestamp of the next frame to deliver */
 +	unsigned short seq_out;     /* sequence numbers of the delivered (de-interleaved) packets */
@@ -262,19 +267,43 @@
 +	int n, i, nout = 0;
 +	size_t len;
 +
-+	if (amr_cfg_canonical(&c)) {
-+		return 0; /* bandwidth-efficient: already canonical */
-+	}
 +	n = amr_unpack(rtp->f.data.ptr, rtp->f.datalen, wideband, &c, &cmr, &ill, &ilp, fr, AMR_MAX_FRAMES);
 +	if (n < 0) {
-+		return 1; /* malformed: the decoder sees a gap and conceals it */
++		return amr_cfg_canonical(&c) ? 0 : 1; /* malformed: the decoder sees a gap and conceals it */
 +	}
 +	if (!c.interleaving) {
-+		len = amr_pack(rtp->f.data.ptr, rtp->f.datalen, wideband, &canonical, cmr, 0, 0, fr, n);
++		/*
++		 * 2026-11-30: redundancy (RFC 4867 4.5): frames already delivered are removed here, before a
++		 * jitter buffer - it would see overlapping packets (40 ms each, 20 ms apart). A frame of a lost
++		 * packet arrives with the next one and is passed on with its own timestamp, in time for a
++		 * jitter buffer, otherwise the decoder places it.
++		 */
++		int skip = 0;
++
++		if (!rtp->amr_rx && !(rtp->amr_rx = ast_calloc(1, sizeof(*rtp->amr_rx)))) {
++			return 1;
++		}
++		rx = rtp->amr_rx;
++		if (rx->have_dedup && (int) (*timestamp - rx->dedup_next) < 0
++			&& (int) (*timestamp - rx->dedup_next) > -(int) (AMR_RX_SLOTS * fs)) {
++			skip = (int) (rx->dedup_next - *timestamp) / (int) fs;
++			if (skip >= n) {
++				return 1; /* only copies of frames already delivered */
++			}
++		}
++		if (!rx->have_dedup || (int) (*timestamp + n * fs - rx->dedup_next) > 0) {
++			rx->dedup_next = *timestamp + n * fs;
++			rx->have_dedup = 1;
++		}
++		if (!skip && amr_cfg_canonical(&c)) {
++			return 0; /* bandwidth-efficient: already canonical */
++		}
++		len = amr_pack(rtp->f.data.ptr, rtp->f.datalen, wideband, &canonical, cmr, 0, 0, fr + skip, n - skip);
 +		if (!len) {
 +			return 1;
 +		}
 +		rtp->f.datalen = len;
++		*timestamp += skip * fs;
 +		return 0;
 +	}
 +
@@ -369,27 +398,164 @@
 +	return 1;
 +}
 +
++/*
++ * 2026-11-30: AMR/AMR-WB sending.
++ * - Several frames per packet when the leg's framing (ptime, pjsip: use_ptime=yes) is 40 ms or more:
++ *   speech frames are held until the packet is full; a SID/NO_DATA frame (DTX starts) sends at once.
++ * - Redundancy (RFC 4867 4.5): while the peer reports loss in its RTCP receiver reports (AMR_RED_ON
++ *   percent, off at AMR_RED_OFF), the frame before the packet is sent again in front of it, and the
++ *   packet's timestamp is one frame earlier - unless the peer's max-red does not allow it.
++ */
++#define AMR_RED_ON    5.0
++#define AMR_RED_OFF   2.0
++#define AMR_RED_CHECK 250      /* packets between two checks (5 s); RTCP reports come every ~5 s */
++#define AMR_TX_MAX_FPP 4       /* frames per packet at most */
++
++struct amr_tx {
++	struct amr_frame pend[AMR_TX_MAX_FPP];
++	int npend;
++	unsigned int pend_ts;      /* RTP timestamp of the first held frame */
++	struct amr_frame prev;     /* the last frame sent, for redundancy */
++	int have_prev;
++	unsigned int prev_ts;
++	int red;
++	int checks;
++	unsigned int check_count, check_lost;
++};
++
++/* the peer's max-red (ms) for this payload type; -1 = no limit */
++static int amr_leg_max_red(struct ast_rtp_instance *instance, int code)
++{
++	struct ast_format *format = code < 0 ? NULL
++		: ast_rtp_codecs_get_payload_format(ast_rtp_instance_get_codecs(instance), code);
++	struct amr_attr *attr = format ? ast_format_get_attribute_data(format) : NULL;
++	int res = attr ? attr->max_red : -1;
++
++	ao2_cleanup(format);
++	return res;
++}
++
++/*
++ * After the timestamp of this frame is known (rtp->lastts): returns 0 to hold the frame (no packet now),
++ * 1 to send *framep - maybe replaced by txf (several frames, redundancy) - starting *back RTP clock
++ * units before rtp->lastts.
++ */
++static int amr_tx_build(struct ast_rtp *rtp, struct ast_rtp_instance *instance, int code, int wb,
++	const struct amr_cfg *c, struct ast_frame **framep, struct ast_frame *txf, unsigned char *buf, size_t buflen,
++	unsigned int *back)
++{
++	struct ast_frame *frame = *framep;
++	struct amr_tx *tx;
++	struct amr_frame fr[AMR_MAX_FRAMES], all[AMR_MAX_FRAMES];
++	const unsigned int fs = wb ? 320 : 160;
++	const unsigned int framing = ast_rtp_codecs_get_framing(ast_rtp_instance_get_codecs(instance));
++	const int fpp = framing >= 40 && framing % 20 == 0 ? MIN(framing / 20, AMR_TX_MAX_FPP) : 1;
++	unsigned int cmr, ill, ilp;
++	int n, nall, red, speech;
++	size_t len;
++
++	*back = 0;
++	n = amr_unpack(frame->data.ptr, frame->datalen, wb, c, &cmr, &ill, &ilp, fr, AMR_MAX_FRAMES);
++	if (n != 1) {
++		return 1; /* several frames already, or not parsable: as it is */
++	}
++	if (!rtp->amr_tx && !(rtp->amr_tx = ast_calloc(1, sizeof(*rtp->amr_tx)))) {
++		return 1;
++	}
++	tx = rtp->amr_tx;
++
++	/* redundancy from the loss the peer reports */
++	if (++tx->checks >= AMR_RED_CHECK) {
++		const unsigned int lost_total = rtp->rtcp ? rtp->rtcp->reported_lost : 0;
++
++		if (tx->check_count && rtp->txcount > tx->check_count) {
++			const int lost = (int) (lost_total - tx->check_lost);
++			const double pct = lost > 0 ? 100.0 * lost / (rtp->txcount - tx->check_count) : 0.0;
++			const int max_red = amr_leg_max_red(instance, code);
++
++			if (!tx->red && pct >= AMR_RED_ON && (max_red < 0 || max_red >= 20)) {
++				tx->red = 1;
++				ast_log(LOG_NOTICE, "AMR%s: peer reports %.1f%% loss -> redundancy on (frame before each packet)\n",
++					wb ? "-WB" : "", pct);
++			} else if (tx->red && pct <= AMR_RED_OFF) {
++				tx->red = 0;
++				ast_log(LOG_NOTICE, "AMR%s: peer reports %.1f%% loss -> redundancy off\n", wb ? "-WB" : "", pct);
++			}
++		}
++		tx->checks = 0;
++		tx->check_count = rtp->txcount ? rtp->txcount : 1;
++		tx->check_lost = lost_total;
++	}
++
++	speech = fr[0].ft <= (wb ? 8 : 7);
++	if (fpp > 1) {
++		if (tx->npend && rtp->lastts - tx->pend_ts != tx->npend * fs) {
++			tx->npend = 0; /* not contiguous (a frame was not written): the held frames are lost */
++		}
++		if (!tx->npend) {
++			tx->pend_ts = rtp->lastts;
++		}
++		tx->pend[tx->npend++] = fr[0];
++		if (tx->npend < fpp && speech) {
++			return 0;
++		}
++		memcpy(all, tx->pend, tx->npend * sizeof(all[0]));
++		nall = tx->npend;
++		*back = (tx->npend - 1) * fs;
++		tx->npend = 0;
++	} else {
++		all[0] = fr[0];
++		nall = 1;
++	}
++	red = tx->red && tx->have_prev && tx->prev_ts == rtp->lastts - *back - fs && nall < AMR_MAX_FRAMES;
++	if (red) {
++		memmove(all + 1, all, nall * sizeof(all[0]));
++		all[0] = tx->prev;
++		nall++;
++		*back += fs;
++	}
++	tx->prev = all[nall - 1];
++	tx->have_prev = tx->prev.ft <= (wb ? 9 : 8); /* speech or SID */
++	tx->prev_ts = rtp->lastts;
++	if (nall == 1) {
++		return 1;
++	}
++	len = amr_pack(buf + AST_FRIENDLY_OFFSET, buflen - AST_FRIENDLY_OFFSET, wb, c, cmr, 0, 0, all, nall);
++	if (!len) {
++		*back = 0;
++		return 1;
++	}
++	*txf = *frame;
++	txf->data.ptr = buf + AST_FRIENDLY_OFFSET;
++	txf->offset = AST_FRIENDLY_OFFSET;
++	txf->datalen = len;
++	*framep = txf;
++	return 1;
++}
++
  static int rtp_raw_write(struct ast_rtp_instance *instance, struct ast_frame *frame, int codec)
  {
  	struct ast_rtp *rtp = ast_rtp_instance_get_data(instance);
-@@ -5291,6 +5466,11 @@
+@@ -5291,6 +5630,12 @@
  	struct ast_rtp_engine_test *test = ast_rtp_instance_get_test(instance);
  #endif
  
 +	struct ast_frame amr_tx_frame;
 +	unsigned char amr_tx_buf[AST_FRIENDLY_OFFSET + 1100];
-+	int amr_wb;
++	int amr_wb, amr_leg;
 +	struct amr_cfg amr_c;
++	unsigned int amr_back = 0; /* 2026-11-30: the packet starts this many RTP clock units before lastts */
 +
  	if (ast_format_cmp(frame->subclass.format, ast_format_g722) == AST_FORMAT_CMP_EQUAL) {
  		frame->samples /= 2;
  	}
-@@ -5299,6 +5479,25 @@
+@@ -5299,6 +5644,26 @@
  		return 0;
  	}
  
 +	/* 2026-11-29: AMR/AMR-WB from the canonical form into this leg's payload configuration */
-+	if (amr_leg_cfg(instance, codec, &amr_wb, &amr_c) && !amr_cfg_canonical(&amr_c)) {
++	amr_leg = frame->frametype == AST_FRAME_VOICE && amr_leg_cfg(instance, codec, &amr_wb, &amr_c);
++	if (amr_leg && !amr_cfg_canonical(&amr_c)) {
 +		const struct amr_cfg canonical = { 0, };
 +		struct amr_frame fr[AMR_MAX_FRAMES];
 +		unsigned int cmr, ill, ilp;
@@ -410,7 +576,29 @@
  #ifdef TEST_FRAMEWORK
  	if (test && test->send_report) {
  		test->send_report = 0;
-@@ -7460,6 +7659,17 @@
+@@ -5407,6 +5772,12 @@
+ 
+ 	ast_rtp_instance_get_remote_address(instance, &remote_address);
+ 
++	/* 2026-11-30: AMR/AMR-WB: several frames per packet (ptime), redundancy - after lastts is known */
++	if (amr_leg && !amr_tx_build(rtp, instance, codec, amr_wb, &amr_c, &frame, &amr_tx_frame, amr_tx_buf,
++			sizeof(amr_tx_buf), &amr_back)) {
++		return 0; /* held for a packet with several frames */
++	}
++
+ 	/* If we know the remote address construct a packet and send it out */
+ 	if (!ast_sockaddr_isnull(&remote_address)) {
+ 		int hdrlen = 12;
+@@ -5429,7 +5800,7 @@
+ 		rtpheader = (unsigned char *)(frame->data.ptr - hdrlen);
+ 
+ 		put_unaligned_uint32(rtpheader, htonl((2 << 30) | (ext << 28) | (codec << 16) | (seqno) | (mark << 23)));
+-		put_unaligned_uint32(rtpheader + 4, htonl(rtp->lastts));
++		put_unaligned_uint32(rtpheader + 4, htonl(rtp->lastts - amr_back));
+ 		put_unaligned_uint32(rtpheader + 8, htonl(rtp->ssrc));
+ 
+ 		/* We assume right now that we will only ever have the abs-send-time extension in the packet
+@@ -7460,6 +7831,17 @@
  		return -1;
  	}
  
@@ -428,7 +616,7 @@
  	/*
  	 * Even if we are no longer in dtmf, we could still be receiving
  	 * re-transmissions of the last dtmf end still.  Feed those to the
-@@ -8262,6 +8472,17 @@
+@@ -8262,6 +8644,17 @@
  		}
  	}
  

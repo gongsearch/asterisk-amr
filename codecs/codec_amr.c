@@ -36,6 +36,7 @@
 struct amr_coder_pvt {
 	void *state; /* May be encoder or decoder */
 	unsigned int frames;
+	int enc_mode; /* 2026-11-30: encoder: mode in use (-1: not yet), see amr_next_mode() */
 	/* decoder only: loss/redundancy tracking */
 	int have_seq;
 	unsigned short last_seq;
@@ -69,6 +70,7 @@ static int lintoamr_new(struct ast_trans_pvt *pvt)
 	}
 
 	apvt->frames = 0;
+	apvt->enc_mode = -1;
 	ast_debug(3, "Created encoder (%d -> AMR) %p (Format %p)\n", sample_rate, apvt, pvt->explicit_dst);
 
 	return 0;
@@ -114,6 +116,50 @@ static int lintoamr_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	return 0;
 }
 
+/*
+ * 2026-11-30: the mode for the next frame (RFC 4867 8.1). The target - start mode or the peer's CMR - is
+ * limited to the negotiated mode-set (a CMR outside it: the next lower mode of the set, else its
+ * lowest); a change happens only at every mode-change-period-th frame, and with mode-change-neighbor=1
+ * only to the neighbouring mode of the set.
+ */
+static int amr_next_mode(struct amr_coder_pvt *apvt, const struct amr_attr *attr, int wideband)
+{
+	const int max = wideband ? 8 : 7;
+	const unsigned int set = attr && attr->mode_set ? attr->mode_set : (1u << (max + 1)) - 1;
+	int target = attr ? attr->mode_current : max, m;
+
+	if (target < 0 || target > max) {
+		target = max;
+	}
+	if (!(set & (1u << target))) {
+		for (m = target; m >= 0 && !(set & (1u << m)); m--) {
+		}
+		if (m < 0) {
+			for (m = 0; m <= max && !(set & (1u << m)); m++) {
+			}
+		}
+		target = m <= max ? m : max;
+	}
+	if (apvt->enc_mode < 0) {
+		apvt->enc_mode = target; /* the start mode is not a change */
+	} else if (target != apvt->enc_mode
+		&& (!attr || attr->mode_change_period <= 1 || apvt->frames % attr->mode_change_period == 0)) {
+		if (attr && attr->mode_change_neighbor) {
+			const int dir = target > apvt->enc_mode ? 1 : -1;
+
+			for (m = apvt->enc_mode + dir; m >= 0 && m <= max && !(set & (1u << m)); m += dir) {
+			}
+			if (m >= 0 && m <= max) {
+				apvt->enc_mode = m;
+			}
+		} else {
+			apvt->enc_mode = target;
+		}
+	}
+	apvt->frames++;
+	return apvt->enc_mode;
+}
+
 static struct ast_frame *lintoamr_frameout(struct ast_trans_pvt *pvt)
 {
 	struct amr_coder_pvt *apvt = pvt->pvt;
@@ -125,10 +171,10 @@ static struct ast_frame *lintoamr_frameout(struct ast_trans_pvt *pvt)
 
 	struct amr_attr *attr = ast_format_get_attribute_data(pvt->f.subclass.format);
 	const int dtx = attr ? attr->vad : 0;
-	const int mode = attr ? attr->mode_current : 0;
 	const int aligned = 0; /* 2026-11-29: canonical form inside Asterisk, see include/asterisk/amr.h */
 
 	while (pvt->samples >= frame_size) {
+		const int mode = amr_next_mode(apvt, attr, 16000 == sample_rate);
 		struct ast_frame *current;
 		const int force_speech = 0; /* ignored by underlying API anyway */
 		const short *speech = apvt->buf + samples;

@@ -3,9 +3,9 @@
 Environment: AMR_TEST_HOST (Asterisk IP, also the local bind address), AMR_TEST_USER (endpoint/auth user),
 AMR_TEST_PASSWORD (or AMR_TEST_AUTH_SECTION, read from /etc/asterisk/pjsip.conf), AMR_TEST_PORT (5060),
 AMR_TEST_RING (seconds to wait while ringing, 5), AMR_TEST_RX (file: record received RTP while sending),
-AMR_TEST_BURST (packets dropped in a row every <drop> packets, 1), AMR_TEST_RR_LOSS (percent: send RTCP
+AMR_TEST_BURST (packets dropped in a row every <drop> packets, 1), AMR_TEST_DROP_UNTIL (packet index: no drops from there), AMR_TEST_RR_LOSS (percent: send RTCP
 receiver reports every 100 packets claiming this loss of the received stream), AMR_TEST_SDP_PTIME (a=ptime
-in the offer, default: the send ptime).
+in the offer, default: the send ptime), AMR_TEST_RX_TS (store the RTP timestamp instead of the index).
 In-dialog re-INVITEs are answered with one of the offered codecs (488 if none is ours).
 usage: sip_amr_test.py <exten> <variant: be|oa|crc|robust|il|all|both> [<pktfile|recv:FILE> <ptime ms> <drop every n-th packet (0=none)>]
 The password is never printed."""
@@ -16,6 +16,7 @@ PKT = sys.argv[3] if len(sys.argv) > 3 else None
 PTIME = int(sys.argv[4]) if PKT else 20
 DROP = int(sys.argv[5]) if PKT else 0
 BURST = int(os.environ.get("AMR_TEST_BURST", "1"))  # consecutive packets dropped every DROP packets
+DROP_UNTIL = int(os.environ.get("AMR_TEST_DROP_UNTIL", "1000000000"))  # no more drops from this packet on
 USER = os.environ.get("AMR_TEST_USER", "amrtest")
 HOST = os.environ.get("AMR_TEST_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AMR_TEST_PORT", "5060"))
@@ -146,7 +147,7 @@ elif PKT:
     rr_ssrc = None; rr_seq = rr_n = 0
     while off < len(data):
         n, fidx = struct.unpack(">HI", data[off:off + 6]); pl = data[off + 6:off + 6 + n]; off += 6 + n
-        if not (DROP and 3 <= idx % DROP < 3 + BURST):
+        if not (DROP and 3 <= idx % DROP < 3 + BURST and idx < DROP_UNTIL):
             r.sendto(struct.pack(">BBHII", 0x80, pt | (0x80 if idx == 0 else 0), seq & 0xffff, (ts + step * fidx) & 0xffffffff, ssrc) + pl, (rhost, rport))
             sent += 1
         seq += 1; idx += 1
@@ -156,8 +157,9 @@ elif PKT:
             except (BlockingIOError, socket.timeout): break
             if len(d) > 12 and 96 <= (d[1] & 0x7f) < 128:
                 rr_ssrc, rr_seq = struct.unpack(">I", d[8:12])[0], struct.unpack(">H", d[2:4])[0]; rr_n += 1
-                if rxf:
-                    rxf.write(struct.pack(">HI", len(d) - 12 - 4 * (d[0] & 0x0f), rxn)); rxf.write(d[12 + 4 * (d[0] & 0x0f):]); rxn += 1
+                if rxf:  # AMR_TEST_RX_TS: the RTP timestamp instead of the packet index
+                    tag = struct.unpack(">I", d[4:8])[0] if os.environ.get("AMR_TEST_RX_TS") else rxn
+                    rxf.write(struct.pack(">HI", len(d) - 12 - 4 * (d[0] & 0x0f), tag)); rxf.write(d[12 + 4 * (d[0] & 0x0f):]); rxn += 1
         if RR_LOSS is not None and rr_ssrc is not None and idx % 100 == 0:
             # RTCP receiver report claiming RR_LOSS percent loss of Asterisk's stream (cumulative), to rport + 1
             lost = int(rr_n * RR_LOSS / 100); frac = min(255, int(256 * RR_LOSS / 100))  # of the packets sent to us
