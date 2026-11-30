@@ -16,6 +16,10 @@
 #include "asterisk/logger.h"            /* for ast_log, ast_debug, etc */
 #include "asterisk/module.h"
 #include "asterisk/translate.h"         /* for ast_trans_pvt, etc */
+#include "asterisk/channel.h"           /* for ast_channel_writetrans, iterators */
+#include "asterisk/lock.h"              /* for ast_mutex_t, ast_cond_t */
+#include "asterisk/rtp_engine.h"        /* for ast_rtp_instance_get_stats */
+#include "asterisk/utils.h"             /* for ast_pthread_create_background */
 
 #include <opencore-amrnb/interf_dec.h>
 #include <opencore-amrnb/interf_enc.h>
@@ -37,6 +41,13 @@ struct amr_coder_pvt {
 	void *state; /* May be encoder or decoder */
 	unsigned int frames;
 	int enc_mode; /* 2026-11-30: encoder: mode in use (-1: not yet), see amr_next_mode() */
+	/* 2026-11-30: encoder: our change-mode request to the peer (15 = none), see amr_tune_channel() */
+	unsigned int cmr_req;
+	int cmr_low;                /* we asked for a lower mode because of loss */
+	int cmr_release;            /* frames that still ask for the highest mode, then 15 */
+	int have_stats;
+	unsigned int rx_count, rx_ploss;
+	double rx_loss;             /* percent, smoothed */
 	/* decoder only: loss/redundancy tracking */
 	int have_seq;
 	unsigned short last_seq;
@@ -49,6 +60,8 @@ struct amr_coder_pvt {
 	unsigned char last_frame[1 + 61]; /* last good frame (storage format), repeated for short losses */
 	int16_t buf[BUFFER_SAMPLES];
 };
+
+static int tune_encoders; /* 2026-11-30: encoders in use (only then the tuner looks at the channels) */
 
 static int lintoamr_new(struct ast_trans_pvt *pvt)
 {
@@ -71,6 +84,8 @@ static int lintoamr_new(struct ast_trans_pvt *pvt)
 
 	apvt->frames = 0;
 	apvt->enc_mode = -1;
+	apvt->cmr_req = 15;
+	ast_atomic_fetchadd_int(&tune_encoders, +1);
 	ast_debug(3, "Created encoder (%d -> AMR) %p (Format %p)\n", sample_rate, apvt, pvt->explicit_dst);
 
 	return 0;
@@ -196,7 +211,7 @@ static struct ast_frame *lintoamr_frameout(struct ast_trans_pvt *pvt)
 		} else if (((out[0] >> 3) & 0x0f) == 15) { /* NO_DATA (FT=15) */
 			current = NULL; /* in case of silence do DTX */
 		} else if (aligned) {
-			pvt->outbuf.uc[0] = (15 << 4); /* Change-Mode Request (CMR): no */
+			pvt->outbuf.uc[0] = (apvt->cmr_req << 4); /* Change-Mode Request (CMR) */
 			/* add one byte, because we added the CMR byte */
 			current = ast_trans_frameout(pvt, status + 1, frame_size);
 		} else {
@@ -214,7 +229,10 @@ static struct ast_frame *lintoamr_frameout(struct ast_trans_pvt *pvt)
 			}
 			/* restore first two bytes: [ CMR |F| FT |Q] */
 			out[0] |= ((type << 7) | (quality << 6));
-			pvt->outbuf.uc[0] = ((15 << 4) | (another << 3) | (type >> 1)); /* CMR: no */
+			pvt->outbuf.uc[0] = ((apvt->cmr_req << 4) | (another << 3) | (type >> 1)); /* CMR, see amr_tune_channel() */
+			if (apvt->cmr_release && --apvt->cmr_release == 0) {
+				apvt->cmr_req = 15; /* the peer had time to go back up */
+			}
 
 			if (8000 == sample_rate) {
 				/* https://tools.ietf.org/html/rfc4867#section-3.6 */
@@ -421,6 +439,7 @@ static void lintoamr_destroy(struct ast_trans_pvt *pvt)
 		E_IF_exit(apvt->state);
 	}
 	apvt->state = NULL;
+	ast_atomic_fetchadd_int(&tune_encoders, -1);
 
 	ast_debug(3, "Destroyed encoder (%d -> AMR) %p\n", sample_rate, apvt);
 }
@@ -538,6 +557,136 @@ static struct ast_translator lin16toamr = {
 	.buf_size = BUFFER_SAMPLES * 2,
 };
 
+/*
+ * 2026-11-30: our change-mode request. Every 2 s, for each channel with our AMR encoder in its write path,
+ * the loss of the peer's stream (rxploss/rxcount of the RTP instance, 10 s windows): from AMR_CMR_ON
+ * percent on, our CMR asks the peer for a lower mode (AMR-WB 12.65 / AMR 7.4 kbit/s, within the mode-set)
+ * - less load on a congested link -, from AMR_CMR_OFF on for the highest mode of the set for a while,
+ * then no request (15) again. Under the channel lock, like ast_write() which runs the encoder.
+ */
+#define AMR_TUNE_MS     2000
+#define AMR_TUNE_WINDOW 5
+#define AMR_CMR_ON      5.0
+#define AMR_CMR_OFF     2.0
+#define AMR_CMR_RELEASE 100    /* frames (2 s) that ask for the highest mode */
+
+static pthread_t tune_thread_id = AST_PTHREADT_NULL;
+AST_MUTEX_DEFINE_STATIC(tune_lock);
+static ast_cond_t tune_cond;
+static int tune_stop;
+
+/* the highest mode of the set that is <= want, else the lowest mode of the set */
+static unsigned int amr_mode_in_set(unsigned int set, unsigned int want, unsigned int max)
+{
+	int m;
+
+	if (!set) {
+		return want;
+	}
+	for (m = want; m >= 0; m--) {
+		if (set & (1u << m)) {
+			return m;
+		}
+	}
+	for (m = 0; m <= (int) max; m++) {
+		if (set & (1u << m)) {
+			return m;
+		}
+	}
+	return want;
+}
+
+static void amr_tune_channel(struct ast_channel *chan)
+{
+	struct ast_trans_pvt *p, *enc_pvt = NULL;
+	struct amr_coder_pvt *enc = NULL;
+	struct ast_rtp_glue *glue;
+	struct ast_rtp_instance *rtp = NULL;
+	struct ast_rtp_instance_stats stats;
+
+	ast_channel_lock(chan);
+	for (p = ast_channel_writetrans(chan); p; p = p->next) {
+		if (p->t && p->t->newpvt == lintoamr_new) {
+			enc_pvt = p;
+			enc = p->pvt;
+		}
+	}
+	if (!enc || !enc->state) {
+		goto done;
+	}
+	glue = ast_rtp_instance_get_glue(ast_channel_tech(chan)->type);
+	if (glue && glue->get_rtp_info) {
+		glue->get_rtp_info(chan, &rtp);
+	}
+	memset(&stats, 0, sizeof(stats));
+	if (!rtp || ast_rtp_instance_get_stats(rtp, &stats, AST_RTP_INSTANCE_STAT_ALL)) {
+		goto done;
+	}
+	if (enc->have_stats && ++enc->have_stats <= AMR_TUNE_WINDOW) {
+		goto done; /* within the window */
+	}
+	if (enc->have_stats) {
+		const unsigned int n = stats.rxcount - enc->rx_count;
+		const int l = (int) (stats.rxploss - enc->rx_ploss);
+		const double pct = n && l > 0 ? 100.0 * l / (n + l) : 0.0;
+		const int wideband = 16000 == enc_pvt->t->src_codec.sample_rate;
+		const unsigned int max = wideband ? 8 : 7;
+		struct amr_attr *attr = ast_format_get_attribute_data(enc_pvt->f.subclass.format);
+		const unsigned int set = attr ? attr->mode_set : 0;
+
+		enc->rx_loss = enc->have_stats > AMR_TUNE_WINDOW + 1 ? (enc->rx_loss + pct) / 2 : pct;
+		if (!enc->cmr_low && enc->rx_loss >= AMR_CMR_ON) {
+			enc->cmr_low = 1;
+			enc->cmr_release = 0;
+			enc->cmr_req = amr_mode_in_set(set, wideband ? 2 : 3, max);
+			ast_log(LOG_NOTICE, "AMR%s %s: %.1f%% loss received -> CMR asks the peer for mode %u\n",
+				wideband ? "-WB" : "", ast_channel_name(chan), enc->rx_loss, enc->cmr_req);
+		} else if (enc->cmr_low && enc->rx_loss <= AMR_CMR_OFF) {
+			enc->cmr_low = 0;
+			enc->cmr_req = amr_mode_in_set(set, max, max);
+			enc->cmr_release = AMR_CMR_RELEASE;
+			ast_log(LOG_NOTICE, "AMR%s %s: %.1f%% loss received -> CMR asks the peer for mode %u again\n",
+				wideband ? "-WB" : "", ast_channel_name(chan), enc->rx_loss, enc->cmr_req);
+		}
+	}
+	enc->have_stats = 1;
+	enc->rx_count = stats.rxcount;
+	enc->rx_ploss = stats.rxploss;
+done:
+	ao2_cleanup(rtp);
+	ast_channel_unlock(chan);
+}
+
+static void *amr_tune_thread(void *data)
+{
+	ast_mutex_lock(&tune_lock);
+	while (!tune_stop) {
+		struct timeval tv = ast_tvadd(ast_tvnow(), ast_samp2tv(AMR_TUNE_MS, 1000));
+		struct timespec ts = { .tv_sec = tv.tv_sec, .tv_nsec = tv.tv_usec * 1000 };
+
+		ast_cond_timedwait(&tune_cond, &tune_lock, &ts);
+		if (tune_stop) {
+			break;
+		}
+		if (tune_encoders > 0) {
+			struct ast_channel_iterator *it;
+			struct ast_channel *chan;
+
+			ast_mutex_unlock(&tune_lock);
+			if ((it = ast_channel_iterator_all_new())) {
+				while ((chan = ast_channel_iterator_next(it))) {
+					amr_tune_channel(chan);
+					ast_channel_unref(chan);
+				}
+				ast_channel_iterator_destroy(it);
+			}
+			ast_mutex_lock(&tune_lock);
+		}
+	}
+	ast_mutex_unlock(&tune_lock);
+	return NULL;
+}
+
 static int unload_module(void)
 {
 	int res;
@@ -547,6 +696,15 @@ static int unload_module(void)
 	res |= ast_unregister_translator(&amrtolin16);
 	res |= ast_unregister_translator(&lin16toamr);
 
+	if (tune_thread_id != AST_PTHREADT_NULL) {
+		ast_mutex_lock(&tune_lock);
+		tune_stop = 1;
+		ast_cond_signal(&tune_cond);
+		ast_mutex_unlock(&tune_lock);
+		pthread_join(tune_thread_id, NULL);
+		tune_thread_id = AST_PTHREADT_NULL;
+		ast_cond_destroy(&tune_cond);
+	}
 	return res;
 }
 
@@ -562,6 +720,13 @@ static int load_module(void)
 	if (res) {
 		unload_module();
 		return AST_MODULE_LOAD_DECLINE;
+	}
+	tune_stop = 0;
+	ast_cond_init(&tune_cond, NULL);
+	if (ast_pthread_create_background(&tune_thread_id, NULL, amr_tune_thread, NULL)) {
+		ast_log(LOG_WARNING, "AMR: no thread for the change-mode requests\n");
+		tune_thread_id = AST_PTHREADT_NULL;
+		ast_cond_destroy(&tune_cond);
 	}
 
 	return AST_MODULE_LOAD_SUCCESS;

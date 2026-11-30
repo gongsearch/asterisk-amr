@@ -55,6 +55,10 @@ the complete RFC 4867 payload format and protection against packet loss.**
 * The peer's change-mode request (CMR) is applied by the encoder, within the negotiated `mode-set` (a mode
   outside: the next lower mode of the set); `mode-change-period` and `mode-change-neighbor` are enforced
   (RFC 4867 8.1).
+* **Change-mode requests to the peer, adaptive:** when we transcode and see 5 % loss or more in the peer's stream
+  (10 s windows), our CMR asks the peer for a lower mode – AMR-WB 12.65 / AMR 7.4 kbit/s, within its `mode-set` – to
+  take load off a congested link; below 2 % it asks for the highest mode of the set for 2 s, then no request again.
+  (AMR has no redundancy mode like EVS, so this helps against congestion, not against pure radio loss.)
 * Several frames per packet when the leg's framing is 40 ms or more (the peer's `a=ptime`; pjsip applies it with
   `use_ptime=yes`); a SID/NO_DATA frame (DTX starts) is sent at once.
 * DTX/VAD of the encoder (`vad` parameter).
@@ -136,7 +140,6 @@ and allow the codecs on your endpoints, for example `allow = amrwb,g722,alaw` in
 * Multi-channel sessions (`channels` > 1) – Asterisk is mono anyway.
 * The frame CRC was implemented literally after RFC 4867 4.4.2.1 and verified against an independent implementation, but
   not against a third-party device.
-* The encoder never asks the peer for another mode (its CMR is always NO_REQ).
 
 ## Background (from the original README)
 
