@@ -38,6 +38,7 @@ M = {"be": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\n"),
      "evsio": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 evs-mode-switch=1\r\n"),
      "g722": ("9", ""),
      "pcma": ("8", "a=rtpmap:8 PCMA/8000\r\n"),
+     "evspcma": ("97 8", "a=rtpmap:97 EVS/16000\r\na=rtpmap:8 PCMA/8000\r\n"),  # no G.722: codec_align quality floor
      "phone": ("97 96 9 8 0", "a=rtpmap:97 EVS/16000\r\na=rtpmap:96 AMR-WB/16000\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:0 PCMU/8000\r\n"),
      "evsrf": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 br=13.2;bw=wb;ch-aw-recv=3\r\n"),
      "evsst": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 ch-send=2\r\n"),
@@ -59,7 +60,7 @@ def recv(t=5):
         hdr = "\r\n".join(l for l in d.split("\r\n") if re.match(r"(Via|From|To|Call-ID|CSeq):", l, re.I))
         if d.startswith("INVITE "):
             body = d.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in d else ""
-            ours = re.findall(r"a=rtpmap:\d+ ([^/\r]+)", SDP)
+            ours = [c for pt, c in re.findall(r"a=rtpmap:(\d+) ([^/\r]+)", SDP) if pt in M[0].split()]  # only offered payload types
             pick = next(((pt, c) for pt, c in re.findall(r"a=rtpmap:(\d+) ([^/\r]+)", body) if c in ours and c != "telephone-event"), None)
             if not pick:
                 send("SIP/2.0 488 Not Acceptable Here\r\n%s\r\nContent-Length: 0\r\n\r\n" % hdr); continue
