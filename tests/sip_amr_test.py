@@ -2,7 +2,10 @@
 """AMR/AMR-WB/EVS negotiation and media test against a running Asterisk, as a PJSIP endpoint.
 Environment: AMR_TEST_HOST (Asterisk IP, also the local bind address), AMR_TEST_USER (endpoint/auth user),
 AMR_TEST_PASSWORD (or AMR_TEST_AUTH_SECTION, read from /etc/asterisk/pjsip.conf), AMR_TEST_PORT (5060),
-AMR_TEST_RING (seconds to wait while ringing, 5), AMR_TEST_RX (file: record received RTP while sending).
+AMR_TEST_RING (seconds to wait while ringing, 5), AMR_TEST_RX (file: record received RTP while sending),
+AMR_TEST_BURST (packets dropped in a row every <drop> packets, 1), AMR_TEST_RR_LOSS (percent: send RTCP
+receiver reports every 100 packets claiming this loss of the received stream), AMR_TEST_SDP_PTIME (a=ptime
+in the offer, default: the send ptime).
 In-dialog re-INVITEs are answered with one of the offered codecs (488 if none is ours).
 usage: sip_amr_test.py <exten> <variant: be|oa|crc|robust|il|all|both> [<pktfile|recv:FILE> <ptime ms> <drop every n-th packet (0=none)>]
 The password is never printed."""
@@ -12,6 +15,7 @@ EXT, VAR = sys.argv[1], sys.argv[2]
 PKT = sys.argv[3] if len(sys.argv) > 3 else None
 PTIME = int(sys.argv[4]) if PKT else 20
 DROP = int(sys.argv[5]) if PKT else 0
+BURST = int(os.environ.get("AMR_TEST_BURST", "1"))  # consecutive packets dropped every DROP packets
 USER = os.environ.get("AMR_TEST_USER", "amrtest")
 HOST = os.environ.get("AMR_TEST_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AMR_TEST_PORT", "5060"))
@@ -38,6 +42,8 @@ M = {"be": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\n"),
      "evsio": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 evs-mode-switch=1\r\n"),
      "g722": ("9", ""),
      "pcma": ("8", "a=rtpmap:8 PCMA/8000\r\n"),
+     "opus": ("111", "a=rtpmap:111 opus/48000/2\r\na=fmtp:111 useinbandfec=1\r\n"),
+     "opusdtx": ("111", "a=rtpmap:111 opus/48000/2\r\na=fmtp:111 useinbandfec=1;usedtx=1\r\n"),
      "evspcma": ("97 8", "a=rtpmap:97 EVS/16000\r\na=rtpmap:8 PCMA/8000\r\n"),  # no G.722: codec_align quality floor
      "phone": ("97 96 9 8 0", "a=rtpmap:97 EVS/16000\r\na=rtpmap:96 AMR-WB/16000\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:0 PCMU/8000\r\n"),
      "evsrf": ("97 9", "a=rtpmap:97 EVS/16000\r\na=fmtp:97 br=13.2;bw=wb;ch-aw-recv=3\r\n"),
@@ -47,7 +53,7 @@ M = {"be": ("96 9", "a=rtpmap:96 AMR-WB/16000\r\n"),
      "both": ("96 97 9", "a=rtpmap:96 AMR-WB/16000\r\na=rtpmap:97 AMR-WB/16000\r\na=fmtp:97 octet-align=1\r\n")}[VAR]
 SDP = ("v=0\r\no=- 1 1 IN IP4 {h}\r\ns=-\r\nc=IN IP4 {h}\r\nt=0 0\r\nm=audio {p} RTP/AVP {pts} 101\r\n{a}"
        "a=rtpmap:9 G722/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:{pt}\r\na=sendrecv\r\n").format(
-    h=HOST, p=RTP, pts=M[0], a=M[1], pt=PTIME)
+    h=HOST, p=RTP, pts=M[0], a=M[1], pt=os.environ.get("AMR_TEST_SDP_PTIME", PTIME))
 
 def send(m): s.sendto(m.encode(), (HOST, PORT))
 
@@ -131,24 +137,34 @@ elif PKT:
     rport = int(re.search(r"^m=audio (\d+)", body, re.M).group(1))
     rhost = re.search(r"^c=IN IP4 (\S+)", body, re.M).group(1)
     pts = re.search(r"^m=audio \d+ RTP/AVP ([\d ]+)", body, re.M).group(1).split()
-    pt = int(next(x for x in pts if re.search(r"a=rtpmap:%s (%s)/" % (x, {"g722": "G722", "pcma": "PCMA"}.get(VAR, "AMR-WB|EVS")), body)))
-    step = 160 if VAR in ("g722", "pcma") else 320  # RTP clock per 20 ms frame (G.722 uses 8 kHz)
+    pt = int(next(x for x in pts if re.search(r"a=rtpmap:%s (%s)/" % (x, {"g722": "G722", "pcma": "PCMA", "opus": "opus", "opusdtx": "opus"}.get(VAR, "AMR-WB|EVS")), body)))
+    step = 160 if VAR in ("g722", "pcma") else 960 if VAR.startswith("opus") else 320  # RTP clock per 20 ms frame (G.722 uses 8 kHz, Opus 48 kHz)
     data = open(PKT, "rb").read(); off = 0; seq = random.randint(0, 60000); ts = random.randint(0, 1 << 30)
     ssrc = random.getrandbits(32); idx = sent = 0; t0 = time.time()
     rxf = open(os.environ["AMR_TEST_RX"], "wb") if os.environ.get("AMR_TEST_RX") else None; rxn = 0; r.setblocking(False)
+    RR_LOSS = float(os.environ["AMR_TEST_RR_LOSS"]) if os.environ.get("AMR_TEST_RR_LOSS") else None
+    rr_ssrc = None; rr_seq = rr_n = 0
     while off < len(data):
         n, fidx = struct.unpack(">HI", data[off:off + 6]); pl = data[off + 6:off + 6 + n]; off += 6 + n
-        if not (DROP and idx % DROP == 3):
+        if not (DROP and 3 <= idx % DROP < 3 + BURST):
             r.sendto(struct.pack(">BBHII", 0x80, pt | (0x80 if idx == 0 else 0), seq & 0xffff, (ts + step * fidx) & 0xffffffff, ssrc) + pl, (rhost, rport))
             sent += 1
         seq += 1; idx += 1
         recv(0.001)  # answer in-dialog requests (re-INVITE) while sending
-        while rxf:
+        while rxf or RR_LOSS is not None:
             try: d = r.recv(2048)
             except (BlockingIOError, socket.timeout): break
             if len(d) > 12 and 96 <= (d[1] & 0x7f) < 128:
-                rxf.write(struct.pack(">HI", len(d) - 12 - 4 * (d[0] & 0x0f), rxn)); rxf.write(d[12 + 4 * (d[0] & 0x0f):]); rxn += 1
-        time.sleep(max(0, t0 + idx * PTIME / 1000 - time.time()))
+                rr_ssrc, rr_seq = struct.unpack(">I", d[8:12])[0], struct.unpack(">H", d[2:4])[0]; rr_n += 1
+                if rxf:
+                    rxf.write(struct.pack(">HI", len(d) - 12 - 4 * (d[0] & 0x0f), rxn)); rxf.write(d[12 + 4 * (d[0] & 0x0f):]); rxn += 1
+        if RR_LOSS is not None and rr_ssrc is not None and idx % 100 == 0:
+            # RTCP receiver report claiming RR_LOSS percent loss of Asterisk's stream (cumulative), to rport + 1
+            lost = int(rr_n * RR_LOSS / 100); frac = min(255, int(256 * RR_LOSS / 100))  # of the packets sent to us
+            r.sendto(struct.pack(">BBHI", 0x81, 201, 7, ssrc) + struct.pack(">IIIIII", rr_ssrc, (frac << 24) | (lost & 0xffffff),
+                     rr_seq, 0, 0, 0), (rhost, rport + 1))
+        # pace by the frame index too: with DTX it jumps (silent frames are not sent), like the timestamp
+        time.sleep(max(0, t0 + max(idx * PTIME, (fidx + 1) * 20) / 1000 - time.time()))
     print("RTP: %d packets, %d sent, %d dropped, pt %d" % (idx, sent, idx - sent, pt))
     if rxf: rxf.close(); print("RTP received: %d packets" % rxn)
     time.sleep(0.5)
