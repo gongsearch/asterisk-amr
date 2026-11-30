@@ -54,6 +54,7 @@ def send(m): s.sendto(m.encode(), (HOST, PORT))
 def recv(t=5):
     end = time.time() + t
     while time.time() < end:
+        s.settimeout(max(0.0005, min(0.05, end - time.time())))  # never block longer than asked (20 ms send pacing)
         try: d = s.recv(65535).decode(errors="replace")
         except socket.timeout: continue
         if d.startswith("SIP/2.0"): return d
