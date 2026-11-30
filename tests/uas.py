@@ -10,8 +10,8 @@ FMTP = {"be": "", "oa": "octet-align=1", "crc": "octet-align=1;crc=1", "robust":
         "il": "octet-align=1;interleaving=12", "all": "octet-align=1;crc=1;robust-sorting=1;interleaving=12",
         "evs": "", "evshf": "hf-only=1", "g722": "", "pcma": "", "evs2": "ch-recv=2"}[VAR]
 CODEC = "EVS/16000" if VAR.startswith("evs") else "G722/8000" if VAR == "g722" else "PCMA/8000" if VAR == "pcma" else "AMR-WB/16000"
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((HOST, PORT)); s.settimeout(0.2)
-r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); r.bind((HOST, 0)); r.settimeout(0.05); RTP = r.getsockname()[1]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((HOST, PORT)); s.settimeout(0.01)
+r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); r.bind((HOST, 0)); r.setblocking(False); RTP = r.getsockname()[1]
 out = open(OUT, "wb"); cnt = 0; end = time.time() + 30; answered = None; pt = None; callid = None; recording = True
 
 def hdrs(m):
@@ -56,10 +56,10 @@ while time.time() < end:
                 break
     except socket.timeout:
         pass
-    while True:
+    while True:  # drain what is there (a blocking drain never ended during a stream: SIP was not answered)
         try:
             d = r.recv(2048)
-        except socket.timeout:
+        except (BlockingIOError, socket.timeout):
             break
         if recording and len(d) > 12 and (d[1] & 0x7f) == pt:
             pl = d[12 + 4 * (d[0] & 0x0f):]; out.write(struct.pack(">HI", len(pl), cnt)); out.write(pl); cnt += 1
