@@ -23,7 +23,8 @@ the complete RFC 4867 payload format and protection against packet loss.**
 
 **Codecs and SDP**
 * AMR (8 kHz, 8 modes, 4.75–12.2 kbit/s) and AMR-WB (16 kHz, 9 modes, 6.6–23.85 kbit/s), pass-through and
-  transcoding (OpenCORE AMR decoders and AMR-NB encoder, VisualOn AMR-WB encoder).
+  transcoding (OpenCORE AMR decoders and AMR-NB encoder, VisualOn AMR-WB encoder – recommended from git with the
+  overflow fix, see [Installing](#installing)).
 * All RFC 4867 SDP parameters are negotiated; the configuration of a call leg is taken from the peer's SDP
   (also from peers that change the parameters in their answer), and the SDP answer echoes them unchanged
   (RFC 4867 8.3.1).
@@ -88,6 +89,21 @@ every Asterisk update. For Asterisk 13 to 16 use the `master` branch of
 For transcoding, install the libraries (pass-through alone does not need them):
 
     sudo apt --assume-yes install libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev
+
+**Recommended: the VisualOn AMR-WB encoder from git.** The last release, 0.1.3 (2013, what distributions ship), has an
+overflow in its 50 Hz high-pass filter (`HP50_12k8`): overdriven input (clipping, a loud speaker into a hot microphone,
+loud music on hold) wraps around instead of saturating and gives loud crackle bursts. It is fixed in git (2025-02,
+not released). Measured, encode → OpenCORE decode against the input: overdriven speech 1.9 dB SNR with 0.1.3,
+10.8 dB with the fix (as normal speech); for normal and full-scale speech the output is bit-identical. Build it
+statically and point Asterisk at it after `./configure`:
+
+    git clone https://git.code.sf.net/p/opencore-amr/vo-amrwbenc && cd vo-amrwbenc
+    git checkout 884dd247dbeb6b2bd2cd3291c4872de95700291f
+    autoreconf -fi && ./configure --prefix=/opt/vo-amrwbenc --disable-shared --with-pic && make && sudo make install
+    # in the Asterisk tree, after ./configure:
+    sed -i 's|^AMR_WB_ENCODER_INCLUDE=.*|AMR_WB_ENCODER_INCLUDE=-I/opt/vo-amrwbenc/include|; s|^AMR_WB_ENCODER_LIB=.*|AMR_WB_ENCODER_LIB=/opt/vo-amrwbenc/lib/libvo-amrwbenc.a -Wl,--exclude-libs,ALL|' makeopts
+
+OpenCORE AMR 0.1.6 (2022) is current; nothing newer exists.
 
 Apply the patches:
 
