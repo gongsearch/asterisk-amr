@@ -628,12 +628,19 @@ static void amr_tune_channel(struct ast_channel *chan)
 	if (enc->have_stats) {
 		const unsigned int n = stats.rxcount - enc->rx_count;
 		const int l = (int) (stats.rxploss - enc->rx_ploss);
-		const double pct = n && l > 0 ? 100.0 * l / (n + l) : 0.0;
+		/* 2026-12-01: more lost plus received than 20 ms packets fit into the window twice is a sequence
+		 * number jump, not loss: that window is ignored (pct < 0) */
+		const double pct = l > 0 && n + l > 2 * (AMR_TUNE_WINDOW * AMR_TUNE_MS / 20) ? -1.0
+			: n && l > 0 ? 100.0 * l / (n + l) : 0.0;
 		const int wideband = 16000 == enc_pvt->t->src_codec.sample_rate;
 		const unsigned int max = wideband ? 8 : 7;
 		struct amr_attr *attr = ast_format_get_attribute_data(enc_pvt->f.subclass.format);
 		const unsigned int set = attr ? attr->mode_set : 0;
 
+		if (pct < 0) {
+			ast_debug(1, "AMR %s: implausible loss window (sequence jump), ignored\n", ast_channel_name(chan));
+			goto next; /* keep the current request */
+		}
 		enc->rx_loss = enc->have_stats > AMR_TUNE_WINDOW + 1 ? (enc->rx_loss + pct) / 2 : pct;
 		if (!enc->cmr_low && enc->rx_loss >= AMR_CMR_ON) {
 			enc->cmr_low = 1;
@@ -649,6 +656,7 @@ static void amr_tune_channel(struct ast_channel *chan)
 				wideband ? "-WB" : "", ast_channel_name(chan), enc->rx_loss, enc->cmr_req);
 		}
 	}
+next:
 	enc->have_stats = 1;
 	enc->rx_count = stats.rxcount;
 	enc->rx_ploss = stats.rxploss;

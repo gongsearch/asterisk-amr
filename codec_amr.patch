@@ -198,7 +198,7 @@
  	ast_free(rtp);
  
  	return 0;
-@@ -5279,6 +5287,337 @@
+@@ -5279,6 +5287,342 @@
  }
  
  /*! \pre instance is locked */
@@ -470,10 +470,15 @@
 +
 +		if (tx->check_count && rtp->txcount > tx->check_count) {
 +			const int lost = (int) (lost_total - tx->check_lost);
-+			const double pct = lost > 0 ? 100.0 * lost / (rtp->txcount - tx->check_count) : 0.0;
++			const unsigned int sent = rtp->txcount - tx->check_count;
++			const double pct = lost > 0 ? 100.0 * lost / sent : 0.0;
 +			const int max_red = amr_leg_max_red(instance, code);
 +
-+			if (!tx->red && pct >= AMR_RED_ON && (max_red < 0 || max_red >= 20)) {
++			/* 2026-12-01: more lost than sent is impossible - a broken receiver report (seen from a VoLTE
++			 * network once in a long call: +41279 lost at once, then 0 %); ignore that window */
++			if (lost > (int) sent) {
++				ast_debug(1, "AMR: implausible RTCP receiver report (%d lost of %u sent), ignored\n", lost, sent);
++			} else if (!tx->red && pct >= AMR_RED_ON && (max_red < 0 || max_red >= 20)) {
 +				tx->red = 1;
 +				ast_log(LOG_NOTICE, "AMR%s: peer reports %.1f%% loss -> redundancy on (frame before each packet)\n",
 +					wb ? "-WB" : "", pct);
@@ -536,7 +541,7 @@
  static int rtp_raw_write(struct ast_rtp_instance *instance, struct ast_frame *frame, int codec)
  {
  	struct ast_rtp *rtp = ast_rtp_instance_get_data(instance);
-@@ -5291,6 +5630,12 @@
+@@ -5291,6 +5635,12 @@
  	struct ast_rtp_engine_test *test = ast_rtp_instance_get_test(instance);
  #endif
  
@@ -549,7 +554,7 @@
  	if (ast_format_cmp(frame->subclass.format, ast_format_g722) == AST_FORMAT_CMP_EQUAL) {
  		frame->samples /= 2;
  	}
-@@ -5299,6 +5644,26 @@
+@@ -5299,6 +5649,26 @@
  		return 0;
  	}
  
@@ -576,7 +581,7 @@
  #ifdef TEST_FRAMEWORK
  	if (test && test->send_report) {
  		test->send_report = 0;
-@@ -5407,6 +5772,12 @@
+@@ -5407,6 +5777,12 @@
  
  	ast_rtp_instance_get_remote_address(instance, &remote_address);
  
@@ -589,7 +594,7 @@
  	/* If we know the remote address construct a packet and send it out */
  	if (!ast_sockaddr_isnull(&remote_address)) {
  		int hdrlen = 12;
-@@ -5429,7 +5800,7 @@
+@@ -5429,7 +5805,7 @@
  		rtpheader = (unsigned char *)(frame->data.ptr - hdrlen);
  
  		put_unaligned_uint32(rtpheader, htonl((2 << 30) | (ext << 28) | (codec << 16) | (seqno) | (mark << 23)));
@@ -598,7 +603,7 @@
  		put_unaligned_uint32(rtpheader + 8, htonl(rtp->ssrc));
  
  		/* We assume right now that we will only ever have the abs-send-time extension in the packet
-@@ -7460,6 +7831,17 @@
+@@ -7460,6 +7836,17 @@
  		return -1;
  	}
  
@@ -616,7 +621,7 @@
  	/*
  	 * Even if we are no longer in dtmf, we could still be receiving
  	 * re-transmissions of the last dtmf end still.  Feed those to the
-@@ -8262,6 +8644,17 @@
+@@ -8262,6 +8649,17 @@
  		}
  	}
  
