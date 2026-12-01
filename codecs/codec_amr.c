@@ -17,6 +17,7 @@
 #include "asterisk/module.h"
 #include "asterisk/translate.h"         /* for ast_trans_pvt, etc */
 #include "asterisk/channel.h"           /* for ast_channel_writetrans, iterators */
+#include "asterisk/cli.h"               /* for ast_cli_entry (amr show) */
 #include "asterisk/lock.h"              /* for ast_mutex_t, ast_cond_t */
 #include "asterisk/rtp_engine.h"        /* for ast_rtp_instance_get_stats */
 #include "asterisk/utils.h"             /* for ast_pthread_create_background */
@@ -36,6 +37,19 @@
 
 /* 2026-11-29: decoder handles multi-frame packets, redundancy (max-red), malformed packets and packet loss */
 #define AMR_MAX_CONCEAL 5 /* lost frames (100 ms) we conceal at most per gap */
+
+/* 2026-12-01: statistics since the module was loaded, for "amr show" (like "opus show") */
+static struct amr_usage {
+	int decoders;            /* decoders in use (encoders: tune_encoders) */
+	int lost_concealed;      /* lost frames concealed (sequence gaps) */
+	int marked_lost;         /* frames the packet marked lost (SPEECH_LOST, Q=0, failed CRC), concealed */
+	int redundant;           /* redundant copies of frames already decoded, skipped */
+	int jb_frames;           /* empty frames of a jitter buffer: comfort noise or concealment */
+	int malformed;           /* malformed RTP payloads (treated as lost) */
+	int peer_requests;       /* mode changes the peer requested (CMR) for our encoder */
+	int cmr_low;             /* our CMR asked the peer for a lower mode (we see loss) */
+	int implausible;         /* loss windows ignored as implausible (sequence jump) */
+} usage;
 
 struct amr_coder_pvt {
 	void *state; /* May be encoder or decoder */
@@ -114,6 +128,7 @@ static int amrtolin_new(struct ast_trans_pvt *pvt)
 	apvt->bad_packets = 0;
 	apvt->have_last = 0;
 	ast_debug(3, "Created decoder (AMR -> %d) %p\n", sample_rate, apvt);
+	ast_atomic_fetchadd_int(&usage.decoders, +1);
 
 	return 0;
 }
@@ -315,6 +330,7 @@ static int amrtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 		/* 2026-11-29: native PLC - an interpolated frame of the jitter buffer (JITTERBUFFER()) */
 		if (pvt->samples + frame_size <= pvt->t->buffer_samples) {
 			amr_conceal_one(pvt, apvt->plc_frames++);
+			ast_atomic_fetchadd_int(&usage.jb_frames, 1);
 			if (apvt->have_ts) {
 				apvt->next_ts += 20;
 			}
@@ -325,11 +341,15 @@ static int amrtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	/* the payload is in the canonical form (res_rtp_asterisk converts the call leg's packing) */
 	n = amr_unpack(f->data.ptr, f->datalen, wideband, &canonical, &cmr, &ill, &ilp, fr, AMR_MAX_FRAMES);
 	if (n < 0) {
+		ast_atomic_fetchadd_int(&usage.malformed, 1);
 		if (apvt->bad_packets++ % 500 == 0) {
 			ast_log(LOG_WARNING, "malformed %s RTP payload (%d bytes, %s), treated as lost (%u so far)\n",
 				wideband ? "AMR-WB" : "AMR", f->datalen, "canonical", apvt->bad_packets);
 		}
 	} else if (attr && cmr <= (wideband ? 8 : 7)) {
+		if (attr->mode_current != cmr) {
+			ast_atomic_fetchadd_int(&usage.peer_requests, 1);
+		}
 		attr->mode_current = cmr; /* change-mode request for our encoder */
 	}
 
@@ -382,6 +402,7 @@ static int amrtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 			break;
 		}
 		amr_conceal_one(pvt, run++);
+		ast_atomic_fetchadd_int(&usage.lost_concealed, 1);
 		if (apvt->have_ts) {
 			apvt->next_ts += 20;
 		}
@@ -392,6 +413,7 @@ static int amrtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 		const int is_lost = fr[i].ft == AMR_FT_SPEECH_LOST || !fr[i].q;
 
 		if (has_ts && apvt->have_ts && ts < apvt->next_ts - 10) {
+			ast_atomic_fetchadd_int(&usage.redundant, 1);
 			continue; /* redundant copy of a frame we already decoded */
 		}
 		if (pvt->samples + frame_size > pvt->t->buffer_samples) {
@@ -400,6 +422,7 @@ static int amrtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 		}
 		if (is_lost) {
 			amr_conceal_one(pvt, run++);
+			ast_atomic_fetchadd_int(&usage.marked_lost, 1);
 		} else {
 			run = 0;
 			amr_storage_frame(&fr[i], storage);
@@ -459,6 +482,7 @@ static void amrtolin_destroy(struct ast_trans_pvt *pvt)
 		D_IF_exit(apvt->state);
 	}
 	apvt->state = NULL;
+	ast_atomic_fetchadd_int(&usage.decoders, -1);
 
 	ast_debug(3, "Destroyed decoder (AMR -> %d) %p\n", sample_rate, apvt);
 }
@@ -638,12 +662,14 @@ static void amr_tune_channel(struct ast_channel *chan)
 		const unsigned int set = attr ? attr->mode_set : 0;
 
 		if (pct < 0) {
+			ast_atomic_fetchadd_int(&usage.implausible, 1);
 			ast_debug(1, "AMR %s: implausible loss window (sequence jump), ignored\n", ast_channel_name(chan));
 			goto next; /* keep the current request */
 		}
 		enc->rx_loss = enc->have_stats > AMR_TUNE_WINDOW + 1 ? (enc->rx_loss + pct) / 2 : pct;
 		if (!enc->cmr_low && enc->rx_loss >= AMR_CMR_ON) {
 			enc->cmr_low = 1;
+			ast_atomic_fetchadd_int(&usage.cmr_low, 1);
 			enc->cmr_release = 0;
 			enc->cmr_req = amr_mode_in_set(set, wideband ? 2 : 3, max);
 			ast_log(LOG_NOTICE, "AMR%s %s: %.1f%% loss received -> CMR asks the peer for mode %u\n",
@@ -695,9 +721,46 @@ static void *amr_tune_thread(void *data)
 	return NULL;
 }
 
+static char *handle_cli_amr_show(struct ast_cli_entry *e, int cmd, struct ast_cli_args *a)
+{
+	struct amr_usage u;
+
+	switch (cmd) {
+	case CLI_INIT:
+		e->command = "amr show";
+		e->usage =
+			"Usage: amr show\n"
+			"       Displays AMR/AMR-WB encoder/decoder utilization and what the loss handling did since the module was loaded.\n";
+		return NULL;
+	case CLI_GENERATE:
+		return NULL;
+	}
+	if (a->argc != 2) {
+		return CLI_SHOWUSAGE;
+	}
+	u = usage;
+	ast_cli(a->fd, "%d/%d encoders/decoders are in use (AMR and AMR-WB).\n", tune_encoders, u.decoders);
+	ast_cli(a->fd, "Lost frames:        %d concealed (sequence gaps), %d marked lost in the packet (concealed)\n",
+		u.lost_concealed, u.marked_lost);
+	ast_cli(a->fd, "Redundancy:         %d redundant copies skipped (already decoded); sending: see the NOTICE \"AMR: peer reports ... redundancy on/off\"\n",
+		u.redundant);
+	ast_cli(a->fd, "Jitter buffer:      %d empty frames filled (comfort noise in DTX pauses or concealment)\n", u.jb_frames);
+	ast_cli(a->fd, "Malformed packets:  %d (treated as lost)\n", u.malformed);
+	ast_cli(a->fd, "Our encoder:        %d mode requests (CMR) of the peer followed\n", u.peer_requests);
+	ast_cli(a->fd, "The peer's encoder: asked %d times for a lower mode (we see loss)\n", u.cmr_low);
+	ast_cli(a->fd, "Loss windows:       %d ignored as implausible (sequence jump)\n", u.implausible);
+	return CLI_SUCCESS;
+}
+
+static struct ast_cli_entry cli[] = {
+	AST_CLI_DEFINE(handle_cli_amr_show, "Display AMR codec utilization and loss handling."),
+};
+
 static int unload_module(void)
 {
 	int res;
+
+	ast_cli_unregister_multiple(cli, ARRAY_LEN(cli));
 
 	res = ast_unregister_translator(&amrtolin);
 	res |= ast_unregister_translator(&lintoamr);
@@ -729,6 +792,7 @@ static int load_module(void)
 		unload_module();
 		return AST_MODULE_LOAD_DECLINE;
 	}
+	ast_cli_register_multiple(cli, ARRAY_LEN(cli));
 	tune_stop = 0;
 	ast_cond_init(&tune_cond, NULL);
 	if (ast_pthread_create_background(&tune_thread_id, NULL, amr_tune_thread, NULL)) {

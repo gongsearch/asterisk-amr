@@ -11,7 +11,11 @@ the complete RFC 4867 payload format and protection against packet loss.**
 ## Part of a set
 
 Five repositories for Asterisk 24 that are used together on a production system (VoLTE and SIP trunks, DECT
-phones, softphones). Each one also works on its own.
+phones, softphones). Each one also works on its own; [asterisk-hd-voice](https://github.com/gongsearch/asterisk-hd-voice)
+builds, tests and installs all of them with one script.
+
+[![build](https://github.com/gongsearch/asterisk-amr/actions/workflows/build.yml/badge.svg)](https://github.com/gongsearch/asterisk-amr/actions/workflows/build.yml)
+(every push: Asterisk 24.0.0 with the whole set built and tested)
 
 | Repository | What it adds |
 |---|---|
@@ -20,6 +24,7 @@ phones, softphones). Each one also works on its own.
 | [asterisk-opus](https://github.com/gongsearch/asterisk-opus) (branch `asterisk-24`) | open-source Opus transcoding with libopus 1.6: FEC, DRED, deep PLC, FEC adapted to the reported loss |
 | [asterisk-plc](https://github.com/gongsearch/asterisk-plc) | packet loss concealment for G.711 and G.722 |
 | [asterisk-codec-align](https://github.com/gongsearch/asterisk-codec-align) | re-INVITEs bridged call legs to a common codec, so Asterisk does not transcode; comfort noise for DTX legs, RTCP quality samples |
+| [asterisk-hd-voice](https://github.com/gongsearch/asterisk-hd-voice) | `compile.sh`: builds, tests and installs Asterisk 24 with all five |
 
 **Packet loss across the set:** every decoder conceals lost packets itself (no jitter buffer needed), so
 Asterisk's `genericplc` can stay off.
@@ -74,6 +79,8 @@ Asterisk's `genericplc` can stay off.
   `res_rtp_asterisk`, before a jitter buffer, so it sees ordinary 20 ms packets and the frame of a lost packet arrives
   in time with the next one. Measured behind `JITTERBUFFER(fixed)=60` with 10 % loss: 35.2 dB SNR (per second,
   median) with redundancy, 19.8 dB without.
+* **`amr show`** (CLI): what the loss handling did since the module was loaded – lost frames concealed (sequence gaps and frames marked lost), redundant copies skipped, empty jitter-buffer frames filled, malformed packets, the peer's mode requests followed, our CMR requests for a lower mode and loss windows ignored as implausible – and
+  the encoders/decoders in use (like `opus show`).
 
 **Modes and packetization**
 * The peer's change-mode request (CMR) is applied by the encoder, within the negotiated `mode-set` (a mode

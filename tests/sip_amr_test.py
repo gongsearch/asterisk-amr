@@ -5,7 +5,8 @@ AMR_TEST_PASSWORD (or AMR_TEST_AUTH_SECTION, read from /etc/asterisk/pjsip.conf)
 AMR_TEST_RING (seconds to wait while ringing, 5), AMR_TEST_RX (file: record received RTP while sending),
 AMR_TEST_BURST (packets dropped in a row every <drop> packets, 1), AMR_TEST_DROP_UNTIL (packet index: no drops from there), AMR_TEST_RR_LOSS (percent: send RTCP
 receiver reports every 100 packets claiming this loss of the received stream), AMR_TEST_SDP_PTIME (a=ptime
-in the offer, default: the send ptime), AMR_TEST_RX_TS (store the RTP timestamp instead of the index).
+in the offer, default: the send ptime), AMR_TEST_RX_TS (store the RTP timestamp instead of the index),
+AMR_TEST_JITTER (ms: every packet is sent up to this much later than its slot, uniformly random - network jitter).
 In-dialog re-INVITEs are answered with one of the offered codecs (488 if none is ours).
 usage: sip_amr_test.py <exten> <variant: be|oa|crc|robust|il|all|both> [<pktfile|recv:FILE> <ptime ms> <drop every n-th packet (0=none)>]
 The password is never printed."""
@@ -15,6 +16,7 @@ EXT, VAR = sys.argv[1], sys.argv[2]
 PKT = sys.argv[3] if len(sys.argv) > 3 else None
 PTIME = int(sys.argv[4]) if PKT else 20
 DROP = int(sys.argv[5]) if PKT else 0
+JITTER = float(os.environ.get("AMR_TEST_JITTER", "0"))  # ms of random send delay per packet (network jitter)
 BURST = int(os.environ.get("AMR_TEST_BURST", "1"))  # consecutive packets dropped every DROP packets
 DROP_UNTIL = int(os.environ.get("AMR_TEST_DROP_UNTIL", "1000000000"))  # no more drops from this packet on
 USER = os.environ.get("AMR_TEST_USER", "amrtest")
@@ -166,7 +168,7 @@ elif PKT:
             r.sendto(struct.pack(">BBHI", 0x81, 201, 7, ssrc) + struct.pack(">IIIIII", rr_ssrc, (frac << 24) | (lost & 0xffffff),
                      rr_seq, 0, 0, 0), (rhost, rport + 1))
         # pace by the frame index too: with DTX it jumps (silent frames are not sent), like the timestamp
-        time.sleep(max(0, t0 + max(idx * PTIME, (fidx + 1) * 20) / 1000 - time.time()))
+        time.sleep(max(0, t0 + (max(idx * PTIME, (fidx + 1) * 20) + random.uniform(0, JITTER)) / 1000 - time.time()))
     print("RTP: %d packets, %d sent, %d dropped, pt %d" % (idx, sent, idx - sent, pt))
     if rxf: rxf.close(); print("RTP received: %d packets" % rxn)
     time.sleep(0.5)
