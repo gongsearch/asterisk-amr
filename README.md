@@ -32,9 +32,11 @@ Asterisk's `genericplc` can stay off.
 | Codec | Recovery and concealment |
 |---|---|
 | Opus | in-band FEC of the next packet, then Deep REDundancy (DRED, up to 1 s from later packets), then the neural deep PLC of libopus; the FEC strength follows the loss the peer reports via RTCP |
-| EVS | partial copies of channel-aware mode and redundant frames (both switched on by the reported loss), then the concealment of the 3GPP decoder; comfort noise in DTX pauses |
+| EVS | redundant frames (switched on by the reported loss; partial copies of a peer's channel-aware mode are used), then the concealment of the 3GPP decoder; comfort noise in DTX pauses |
 | AMR, AMR-WB | redundant frames (RFC 4867, switched on by the reported loss), then the concealment of the OpenCORE decoder; CMR asks the peer for a lower bit rate (against congestion) |
 | G.711, G.722 | waveform substitution in the spirit of ITU-T G.711 Appendix I, at 8 and 16 kHz |
+
+Which protection pays off at which loss was measured with ViSQOL: [measured speech quality](https://github.com/gongsearch/asterisk-hd-voice#measured-speech-quality).
 
 ## What this repository contains
 
@@ -73,8 +75,10 @@ Asterisk's `genericplc` can stay off.
   −0.7 dB at 2 %, −8 dB at 14 % loss).
 * Native PLC: interpolated frames of Asterisk's jitter buffer (`JITTERBUFFER()`) are concealed, without
   concealing a gap twice.
-* **Sending redundancy (RFC 4867 4.5), adaptive:** while the peer reports loss in its RTCP receiver reports (5 % on,
-  2 % off), every packet also carries the frame before it – unless the peer's `max-red` is below 20 ms.
+* **Sending redundancy (RFC 4867 4.5), adaptive:** while the peer reports loss in its RTCP receiver reports (3 % on,
+  1 % off; was 5/2 % before the measurements), every packet also carries the frame before it – unless the peer's
+  `max-red` is below 20 ms. Measured with ViSQOL, AMR-WB 23.85 kbit/s: MOS 4.39/4.31/4.19 with redundancy instead of
+  4.12/3.98/3.54 at 5/10/20 % random loss ([measurements](https://github.com/gongsearch/asterisk-hd-voice#measured-speech-quality)).
 * **Received redundancy, also behind a jitter buffer:** copies of frames already delivered are removed in
   `res_rtp_asterisk`, before a jitter buffer, so it sees ordinary 20 ms packets and the frame of a lost packet arrives
   in time with the next one. Measured behind `JITTERBUFFER(fixed)=60` with 10 % loss: 35.2 dB SNR (per second,

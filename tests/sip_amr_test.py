@@ -6,7 +6,8 @@ AMR_TEST_RING (seconds to wait while ringing, 5), AMR_TEST_RX (file: record rece
 AMR_TEST_BURST (packets dropped in a row every <drop> packets, 1), AMR_TEST_DROP_UNTIL (packet index: no drops from there), AMR_TEST_RR_LOSS (percent: send RTCP
 receiver reports every 100 packets claiming this loss of the received stream), AMR_TEST_SDP_PTIME (a=ptime
 in the offer, default: the send ptime), AMR_TEST_RX_TS (store the RTP timestamp instead of the index),
-AMR_TEST_JITTER (ms: every packet is sent up to this much later than its slot, uniformly random - network jitter).
+AMR_TEST_JITTER (ms: every packet is sent up to this much later than its slot, uniformly random - network jitter),
+AMR_TEST_LOSS (percent: random packet loss instead of every n-th packet; AMR_TEST_SEED, default 1: the same pattern every run).
 In-dialog re-INVITEs are answered with one of the offered codecs (488 if none is ours).
 usage: sip_amr_test.py <exten> <variant: be|oa|crc|robust|il|all|both> [<pktfile|recv:FILE> <ptime ms> <drop every n-th packet (0=none)>]
 The password is never printed."""
@@ -19,6 +20,8 @@ DROP = int(sys.argv[5]) if PKT else 0
 JITTER = float(os.environ.get("AMR_TEST_JITTER", "0"))  # ms of random send delay per packet (network jitter)
 BURST = int(os.environ.get("AMR_TEST_BURST", "1"))  # consecutive packets dropped every DROP packets
 DROP_UNTIL = int(os.environ.get("AMR_TEST_DROP_UNTIL", "1000000000"))  # no more drops from this packet on
+LOSS = float(os.environ.get("AMR_TEST_LOSS", "0"))  # random loss in percent (fixed seed: same pattern every run)
+LOSSRNG = random.Random(int(os.environ.get("AMR_TEST_SEED", "1")))
 USER = os.environ.get("AMR_TEST_USER", "amrtest")
 HOST = os.environ.get("AMR_TEST_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AMR_TEST_PORT", "5060"))
@@ -149,7 +152,8 @@ elif PKT:
     rr_ssrc = None; rr_seq = rr_n = 0
     while off < len(data):
         n, fidx = struct.unpack(">HI", data[off:off + 6]); pl = data[off + 6:off + 6 + n]; off += 6 + n
-        if not (DROP and 3 <= idx % DROP < 3 + BURST and idx < DROP_UNTIL):
+        lose = LOSSRNG.random() * 100 < LOSS if LOSS else False
+        if not (DROP and 3 <= idx % DROP < 3 + BURST and idx < DROP_UNTIL) and not lose:
             r.sendto(struct.pack(">BBHII", 0x80, pt | (0x80 if idx == 0 else 0), seq & 0xffff, (ts + step * fidx) & 0xffffffff, ssrc) + pl, (rhost, rport))
             sent += 1
         seq += 1; idx += 1
